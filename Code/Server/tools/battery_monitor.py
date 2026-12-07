@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""電池即時監控小視窗（Pi 桌面）：電池電壓與估計電量、Pi 的 5 V 供電、供電不足紀錄、最近 10 分鐘的電壓曲線。
+"""電池即時監控小視窗（Pi 桌面）：電池電壓與估計電量、Pi 的 5 V 供電、供電不足紀錄、Pi 的 CPU 使用率與溫度、
+最近 10 分鐘的電壓曲線。
 
     python3 tools/battery_monitor.py            # 每 2 秒更新，視窗固定在最上層、右上角
     python3 tools/battery_monitor.py --every 5
@@ -9,6 +10,8 @@
 點一下視窗 = 切換「電源供應」模式（只顯示電壓，不換算電量）；量到低於 NO_BATTERY_V 時顯示「未接電池」。
 電量是 2 串鋰電池的電壓對照（同 endurance_test.estimate_battery_percent），只是估計：馬達出力時電壓會下降、
 停下來後回升，所以要看靜止時的讀數。5 V 與供電不足旗標來自 vcgencmd。
+CPU 使用率：兩次更新之間 /proc/stat 的變化（所有核心平均）；溫度：/sys/class/thermal/thermal_zone0/temp。
+Pi 5 在 85°C 開始自動降頻，所以 70°C 起顯示橘色、80°C 起紅色。
 """
 from __future__ import annotations
 
@@ -25,6 +28,7 @@ PERCENT_TABLE = [(8.40, 100), (8.20, 90), (8.00, 80), (7.80, 70), (7.60, 60), (7
                  (7.00, 20), (6.80, 10), (6.60, 5), (6.40, 0)]
 HISTORY_S = 600
 NO_BATTERY_V = 5.5      # 低於這個電壓 = 電池輸入端沒有電 (例如電源供應器直接接 Pi)
+TEMP_WARN_C, TEMP_HOT_C = 70.0, 80.0    # Pi 5 在 85°C 開始降頻
 
 
 def pcb_version() -> int:
@@ -59,6 +63,24 @@ def percent(v: float) -> int:
         if lv <= v <= hv:
             return round(lp + (v - lv) / (hv - lv) * (hp - lp))
     return 0
+
+
+def cpu_times():
+    """(忙碌, 全部) 的 jiffies，來自 /proc/stat 第一行（所有核心加總）；讀不到為 None。"""
+    try:
+        f = [int(x) for x in Path("/proc/stat").read_text().splitlines()[0].split()[1:]]
+    except Exception:  # noqa: BLE001
+        return None
+    idle = f[3] + (f[4] if len(f) > 4 else 0)          # idle + iowait
+    return sum(f) - idle, sum(f)
+
+
+def cpu_temp():
+    """SoC 溫度 (°C)；讀不到為 None。"""
+    try:
+        return int(Path("/sys/class/thermal/thermal_zone0/temp").read_text()) / 1000.0
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def vcgencmd(*args) -> str:
@@ -108,7 +130,7 @@ def main():
     root.title("電池")
     root.configure(bg=bg)
     root.attributes("-topmost", True)
-    W, H = 300, 210
+    W, H = 300, 232
     root.geometry(f"{W}x{H}+{root.winfo_screenwidth() - W - 12}+48")
 
     big = tk.Label(root, text="--", fg=fg, bg=bg, font=("DejaVu Sans Mono", 26, "bold"))
@@ -117,17 +139,20 @@ def main():
     bar.pack(padx=10)
     info = tk.Label(root, text="", fg=fg, bg=bg, font=("DejaVu Sans Mono", 10), justify="left")
     info.pack(anchor="w", padx=10, pady=(4, 0))
+    cpu = tk.Label(root, text="", fg=fg, bg=bg, font=("DejaVu Sans Mono", 10), justify="left")
+    cpu.pack(anchor="w", padx=10)
     graph = tk.Canvas(root, width=W - 20, height=60, bg="#111", highlightthickness=0)
     graph.pack(padx=10, pady=(4, 6))
 
     hist = deque()
     supply = {"on": False}
+    last_cpu = {"t": cpu_times()}
 
     def toggle(_event=None):
         supply["on"] = not supply["on"]
         root.title("電源供應" if supply["on"] else "電池")
 
-    for w in (root, big, bar, info, graph):
+    for w in (root, big, bar, info, cpu, graph):
         w.bind("<Button-1>", toggle)
 
     def colour(p):
@@ -168,6 +193,13 @@ def main():
         info.config(text=f"Pi 5V  {'--' if v5 is None else f'{v5:4.2f} V'}   {note}\n"
                          f"更新 {time.strftime('%H:%M:%S')}{trend}",
                     fg="#ff5c5c" if "不足" in note else fg)
+        now_cpu, use = cpu_times(), None
+        if now_cpu and last_cpu["t"] and now_cpu[1] > last_cpu["t"][1]:
+            use = 100.0 * (now_cpu[0] - last_cpu["t"][0]) / (now_cpu[1] - last_cpu["t"][1])
+        last_cpu["t"] = now_cpu
+        temp = cpu_temp()
+        cpu.config(text=f"CPU {'--' if use is None else f'{use:3.0f}%'}   溫度 {'--' if temp is None else f'{temp:4.1f}°C'}",
+                   fg=fg if temp is None or temp < TEMP_WARN_C else ("#ffb84d" if temp < TEMP_HOT_C else "#ff5c5c"))
         graph.delete("all")
         if len(hist) >= 2:
             gw, gh = W - 20, 60
