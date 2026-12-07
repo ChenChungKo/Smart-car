@@ -36,69 +36,92 @@ from ramp_track import RampTrack  # noqa: E402
 from route_common import HOLD_FULL_DEG, HOLD_MAX  # noqa: E402
 
 OUT = SERVER / "route_follow_debug"
-ALIGN_PANS = [-90.0, 0.0, 15.0, 30.0, 45.0, 60.0, 75.0, 90.0]   # the right wall and the one ahead; the tags for the heading
+ALIGN_PANS = [-90.0, 0.0, 30.0, 60.0]   # the right wall and the one ahead; the tags for the heading (6 stored looks: within
+                         # 0.3 deg of 8 pans)
+ALIGN_ECHO_M = 0.03      # an echo off the right wall this far from where the car should be is something else: no drive
 ALIGN_M = 0.01           # nearer the line than this is on it (the ramp leaves the car 4 cm each side)
 ALIGN_TURN_DEG = 3.0     # a heading further off than this is turned (Car.turn does no less); the drive steers the rest
 ALIGN_MAX_M, ALIGN_MAX_DEG = 0.06, 12.0      # further off than this was not put in front of the ramp: no drive
 ALIGN_GAP_M = 0.015      # no correction that brings a corner of the body nearer a wall than this
 
 
+def right_wall_x(rig, yaw: float, arena) -> float | None:
+    """The car centre's x (m) from the ultrasonic turned to the right wall, the car heading `yaw` (about +90 deg)."""
+    from scene_capture import SONIC_FRESH_S
+    from wall_fix import wall_echoes
+    rig.point(-90.0)
+    time.sleep(SONIC_FRESH_S)
+    obs = dict(pans={"-90": dict(sonic_cm=rig.sonic())})
+    return next((c for wall, _axis, c, _d in wall_echoes(obs, (0.0, 0.0, yaw), arena) if wall == "right"), None)
+
+
 def align(rig, car, root: Path, line_x: float, arm: bool, say) -> float | None:
-    """Onto the line x = line_x (m) heading +90 deg, measured by wall_fix.wall_pose: turn, strafe, measure again.
-    Returns the heading still off (rad, + = the car points left of it) once on it, else None."""
+    """Onto the line x = line_x (m) heading +90 deg: one look (wall_fix.wall_pose) for the heading and the place, then the
+    gyro keeps the heading and the echo off the right wall alone the place. Returns the heading still off (rad, + = the
+    car points left of it) once on it, else None."""
     import stop_map as sm
     from wall_fix import wall_gap, wall_pose
     sm.init()
     arena = tuple(float(v) for v in rig.arena["arena_size_m"])
     half = (sm.BODY[0] / 2.0, sm.BODY[1] / 2.0)
-    for n in range(1, 5):
-        folder = root / f"align{n}"
-        att = stand(car, rig)
-        obs = rig.capture(folder, ALIGN_PANS)
-        obs["imu"] = att
-        (folder / "obs.json").write_text(json.dumps(obs) + "\n", encoding="utf-8")
-        w = wall_pose(folder, obs, arena)
-        if w is None or 0 not in w["walls"]:
-            say(f"align {n}: no echo off a side wall agrees with the tags: no drive")
+    t0 = time.monotonic()
+    folder = root / "align"
+    att = stand(car, rig)
+    obs = rig.capture(folder, ALIGN_PANS)
+    obs["imu"] = att
+    (folder / "obs.json").write_text(json.dumps(obs) + "\n", encoding="utf-8")
+    w = wall_pose(folder, obs, arena)
+    if w is None or w["walls"].get(0, ("",))[0] != "right":
+        say("no echo off the right wall agrees with the tags: no drive")
+        return None
+    x, y, yaw = w["pose"]
+    side, off = x - line_x, (yaw - math.pi / 2 + math.pi) % (2 * math.pi) - math.pi        # + = right of the line, left of 90
+    say(f"look: x={x * 100:.1f} y={y * 100:.1f} cm h={math.degrees(yaw):.1f} deg; {side * 100:+.1f} cm right of the line, "
+        f"heading {math.degrees(off):+.1f} deg off ({time.monotonic() - t0:.0f} s)")
+    if abs(side) > ALIGN_MAX_M or abs(math.degrees(off)) > ALIGN_MAX_DEG:
+        say("too far off to correct here: no drive")
+        return None
+    if not arm:
+        return off
+    if abs(math.degrees(off)) > ALIGN_TURN_DEG:
+        if wall_gap((x, y, math.pi / 2), arena, half) < ALIGN_GAP_M:
+            say("no room to turn: no drive")
             return None
-        x, y, yaw = w["pose"]
-        side, off = x - line_x, (yaw - math.pi / 2 + math.pi) % (2 * math.pi) - math.pi        # + = right of the line
-        tx, ty, tyaw = w["tags_pose"]
-        say(f"align {n}: walls+tags+IMU x={x * 100:.1f} y={y * 100:.1f} cm h={math.degrees(yaw):.1f} deg (tags alone "
-            f"{tx * 100:.1f}, {ty * 100:.1f}, {math.degrees(tyaw):.1f}); {side * 100:+.1f} cm right of the line, "
-            f"heading {math.degrees(off):+.1f} deg off")
-        if abs(side) > ALIGN_MAX_M or abs(math.degrees(off)) > ALIGN_MAX_DEG:
-            say("too far off to correct here: no drive")
+        turned = car.turn(-off)
+        say(f"  turned {math.degrees(turned):+.1f} deg (asked {-math.degrees(off):+.1f})")
+        off += turned
+        if abs(math.degrees(off)) > ALIGN_TURN_DEG:
+            say("the turn did not bring it straight: no drive")
             return None
-        turn, shift = abs(math.degrees(off)) > ALIGN_TURN_DEG, abs(side) > ALIGN_M
-        if not turn and not shift:
-            say("aligned")
+    for n in range(3):
+        at = right_wall_x(rig, math.pi / 2 + off, arena)
+        if at is None or abs(at - x) > ALIGN_ECHO_M:
+            say(f"the right wall's echo puts it at {'nothing' if at is None else format(at * 100, '.1f') + ' cm'}, "
+                f"not {x * 100:.1f}: no drive")
+            return None
+        x, side = at, at - line_x
+        say(f"  right wall: x={x * 100:.1f} cm, {side * 100:+.1f} cm right of the line, heading {math.degrees(off):+.1f} deg off")
+        if abs(side) <= ALIGN_M:
+            say(f"aligned ({time.monotonic() - t0:.0f} s)")
             return off
-        if not arm:
-            say(f"would {'turn ' + format(-math.degrees(off), '+.1f') + ' deg' if turn else 'strafe ' + ('left' if side > 0 else 'right') + format(abs(side) * 100, ' .1f') + ' cm'}")
-            return None
-        if turn:                             # one thing at a time, then measured again
-            to = (x, y, math.pi / 2)
-        else:
-            to = (x - side * math.sin(yaw), y + side * math.cos(yaw), yaw)
+        if n == 2:
+            break
+        to = (line_x, y, math.pi / 2 + off)
         if wall_gap(to, arena, half) < ALIGN_GAP_M:
             say(f"the correction would end {wall_gap(to, arena, half) * 100:.1f} cm from a wall: no drive")
             return None
-        if turn:
-            say(f"  turned {math.degrees(car.turn(-off)):+.1f} deg (asked {-math.degrees(off):+.1f})")
-        else:
-            way = "left" if side > 0 else "right"
-            rig.point(90.0 if way == "left" else -90.0)
-            # Car.slide stops at an echo nearer than the move's end + SONIC_EXTRA_M (4 cm); on the line the body is 3.5 cm
-            # from the right wall, so to the right that is ALIGN_GAP_M here (the body's side taken that much further in)
-            less = SONIC_EXTRA_M - ALIGN_GAP_M if way == "right" else 0.0
-            done, dyaw, why = car.slide(way, abs(side), (half[0], half[1] - less))
-            say(f"  strafed {way} {done * 100:.1f} cm (asked {abs(side) * 100:.1f}); heading {math.degrees(dyaw):+.1f} deg"
-                + (f"; STOPPED: {why}" if why else ""))
-            rig.point(0.0)
-    say("not aligned after 4 looks: no drive")
+        way = "left" if side > 0 else "right"
+        rig.point(90.0 if way == "left" else -90.0)
+        # Car.slide stops at an echo nearer than the move's end + SONIC_EXTRA_M (4 cm); on the line the body is 3.5 cm
+        # from the right wall, so to the right that is ALIGN_GAP_M here (the body's side taken that much further in)
+        less = SONIC_EXTRA_M - ALIGN_GAP_M if way == "right" else 0.0
+        done, dyaw, why = car.slide(way, abs(side), (half[0], half[1] - less))
+        say(f"  strafed {way} {done * 100:.1f} cm (asked {abs(side) * 100:.1f}); heading {math.degrees(dyaw):+.1f} deg"
+            + (f"; STOPPED: {why}" if why else ""))
+        x += -done if way == "left" else done
+        off += dyaw
+    say("not on the line after 2 strafes: no drive")
     return None
-
 
 
 def main() -> None:

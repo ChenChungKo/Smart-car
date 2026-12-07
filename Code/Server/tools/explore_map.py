@@ -70,6 +70,7 @@ COST_PER_M = 800          # cm^2 of gain one metre of driving is worth
 W_KNOWN = 2.0             # floor the body stood or drove on: free, surer than any one stop's foot
 START_EXTRA_M = 0.02      # the start: the car put with this much more than its turning circle clear
 NEAR_START_M = 0.06       # the first cells of a move may be closer to things than spin-safe (the car stands there)
+RISE_DEG = 2.0            # Car.slide rise_by: driving up the ramp the pitch was this much up 8.0-8.6 cm past its foot (7 drives)
 HEADING_OK_DEG = 3.0
 SONIC_EXTRA_M = 0.04      # driving: an echo nearer than where the move ends + this is something on the way
 SONIC_SETTLE_S = 0.25     # readings begun this long after the drive started (the gimbal faces ahead by then)
@@ -622,11 +623,12 @@ class Car:
             self.coast = min(max(0.5 * self.coast + 0.5 * (abs(turned) - abs(at_stop)), 0.0), math.radians(10.0))
         return turned
 
-    def slide(self, way: str, d: float, half) -> tuple[float, float, str | None]:
+    def slide(self, way: str, d: float, half, rise_by: float | None = None) -> tuple[float, float, str | None]:
         """Move d m straight without turning: forward, back (driving) or left, right (mecanum strafe); the heading held
         by the gyro. The ultrasonic, turned the way it goes by the caller (not for back), stops it when an echo comes
         nearer than where the move ends; the IMU when the car tilts onto a slope (driving: SLOPE_STOP_S) or its roll
         goes ROLL_STOP_DEG off (any move). The drive's IMU way is kept in self.track (ramp_track.RampTrack).
+        rise_by: driving onto what should be a slope, the pitch must be RISE_DEG up within this many m, or it stops.
         Returns (m moved, heading change rad, why it stopped early)."""
         from route_common import HOLD_FULL_DEG, HOLD_MAX, SONIC_ARM_M, SONIC_PIVOT_M
         side = int(self.motion.get("strafe_pwm", 1200))
@@ -642,6 +644,7 @@ class Car:
         roll0, last = (float(first.rpy_deg[0]), first.t) if first is not None else (None, None)
         # a slope met: only from the floor (standing on a ramp already, the drive is the way off it)
         from_floor = first is None or abs(float(first.rpy_deg[1])) <= LEVEL_DEG
+        pitch0, risen = (float(first.rpy_deg[1]) if first is not None else 0.0), 0
         t0 = time.monotonic()
         why, turned = None, 0.0
         self.send(wheels)
@@ -661,12 +664,17 @@ class Car:
                 roll = float(sample.rpy_deg[0])
                 if way in ("forward", "back"):
                     self.track.add(t, float(sample.rpy_deg[1]))
+                    if risen < 3:                                   # three samples in a row: a jolt is not a slope
+                        risen = risen + 1 if float(sample.rpy_deg[1]) - pitch0 > RISE_DEG else 0
                     if from_floor and self.track.tilted(SLOPE_STOP_S):
                         why = f"a slope: pitch {sample.rpy_deg[1]:+.1f} deg"
                         break
                 if roll0 is not None and abs(roll - roll0) > ROLL_STOP_DEG:
                     why = f"roll {roll - roll0:+.1f} deg off the start's (a wheel over an edge?)"
                     break
+            if rise_by is not None and done >= rise_by and risen < 3:
+                why = f"the nose did not rise within {rise_by * 100:.0f} cm"
+                break
             began, cm = rig.sonar.latest
             if face is not None and cm is not None and began > t0 + SONIC_SETTLE_S:
                 gap = cm / 100.0 - face

@@ -20,7 +20,8 @@ from aruco_localizer import imu_tilt
 from route_common import SONIC_ARM_M, SONIC_PIVOT_M
 from scene_eval import place_pose
 
-SQUARE_DEG = 10.0     # an echo counts for a wall when the ultrasonic looks this square on it
+SQUARE_DEG = 15.0     # an echo counts for a wall when the ultrasonic looks this square on it (its cone still holds the wall's
+                      # nearest point: 10-15 deg off sd 1.0 cm, 0-5 deg 1.2 cm, walls under 50 cm)
 GATE_M = 0.10         # ... and puts the car within this of the tags' pose: else it came off a block in front of the wall
 
 
