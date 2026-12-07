@@ -55,10 +55,11 @@ def right_wall_x(rig, yaw: float, arena) -> float | None:
     return next((c for wall, _axis, c, _d in wall_echoes(obs, (0.0, 0.0, yaw), arena) if wall == "right"), None)
 
 
-def align(rig, car, root: Path, line_x: float, arm: bool, say) -> float | None:
+def align(rig, car, root: Path, line_x: float, arm: bool, say, at_pose=None) -> float | None:
     """Onto the line x = line_x (m) heading +90 deg: one look (wall_fix.wall_pose) for the heading and the place, then the
     gyro keeps the heading and the echo off the right wall alone the place. Returns the heading still off (rad, + = the
-    car points left of it) once on it, else None."""
+    car points left of it) once on it, else None. at_pose(x, y, yaw): told where the car is whenever that is known anew."""
+    at_pose = at_pose or (lambda *_: None)
     import stop_map as sm
     from wall_fix import wall_gap, wall_pose
     sm.init()
@@ -75,6 +76,7 @@ def align(rig, car, root: Path, line_x: float, arm: bool, say) -> float | None:
         say("no echo off the right wall agrees with the tags: no drive")
         return None
     x, y, yaw = w["pose"]
+    at_pose(x, y, yaw)
     side, off = x - line_x, (yaw - math.pi / 2 + math.pi) % (2 * math.pi) - math.pi        # + = right of the line, left of 90
     say(f"look: x={x * 100:.1f} y={y * 100:.1f} cm h={math.degrees(yaw):.1f} deg; {side * 100:+.1f} cm right of the line, "
         f"heading {math.degrees(off):+.1f} deg off ({time.monotonic() - t0:.0f} s)")
@@ -100,6 +102,7 @@ def align(rig, car, root: Path, line_x: float, arm: bool, say) -> float | None:
                 f"not {x * 100:.1f}: no drive")
             return None
         x, side = at, at - line_x
+        at_pose(x, y, math.pi / 2 + off)
         say(f"  right wall: x={x * 100:.1f} cm, {side * 100:+.1f} cm right of the line, heading {math.degrees(off):+.1f} deg off")
         if abs(side) <= ALIGN_M:
             say(f"aligned ({time.monotonic() - t0:.0f} s)")
@@ -120,6 +123,7 @@ def align(rig, car, root: Path, line_x: float, arm: bool, say) -> float | None:
             + (f"; STOPPED: {why}" if why else ""))
         x += -done if way == "left" else done
         off += dyaw
+        at_pose(x, y, math.pi / 2 + off)
     say("not on the line after 2 strafes: no drive")
     return None
 

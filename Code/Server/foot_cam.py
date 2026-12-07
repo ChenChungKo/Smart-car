@@ -53,6 +53,7 @@ MIN_LIT = 40.0         # V under which a pixel's colour is not trusted (and is n
 BLUE_ONLY = 0.10       # log(B/R) of the least blue colour in view: above this even that is foam, no floor is seen
 FLOOR_CHROMA = 0.08    # log-colour distance from the floor's colour within which a lit pixel can be floor
 CHROMA_T = 0.12        # farther than this from the floor's colour is a coloured thing (foam: 0.35-0.55)
+FLOOR_PEAK = 0.30      # _own_colour
 STEP_SHARE = 0.25      # the foot is an edge: across it the face's colour or darkness changes by this share at least
 TAG_PAPER = 1.45       # the sheet a wall tag is printed on, as a multiple of the tag's side
 COLOUR_SHARE = 0.5     # a row with this share of the face's colour still is the face (a mirror image has less)
@@ -77,6 +78,18 @@ BODY_ROWS_FILE = "body_rows.json"   # per pixel column of a fixed camera, the lo
 WALL_BAND_M = 0.05     # feet this near the arena's edge (or beyond it) are a wall's
 LABEL_RANGE_M = 0.80   # outlines nearer than this get their range written under them
 MAX_RANGE_M = 0.50     # beyond this a degree of tilt is over 4 cm and the points get sparse
+
+
+def _own_colour(chroma: np.ndarray) -> float:
+    """How far from its own colour the floor of a picture goes: up to where the peak of the colour distances round it has come
+    down to FLOOR_PEAK of its height. Out of white balance the peak itself is wide. What comes after it is something else: a light
+    blue ramp up close (a smear of 0.1-0.4) was counted as the floor's variation and raised the limit that should have told it
+    (0.2-0.4 instead of 0.12)."""
+    hist, _ = np.histogram(chroma, bins=40, range=(0.0, 0.4))
+    hist = np.convolve(hist, [1, 2, 3, 2, 1], mode="same")
+    top = int(np.argmax(hist[:5]))
+    low = np.flatnonzero(hist[top:] < FLOOR_PEAK * hist[top])
+    return 0.01 * (top + int(low[0])) if len(low) else math.inf
 
 
 def _share(values: np.ndarray, q: float) -> float:
@@ -386,7 +399,7 @@ class FootCamera:
         du, dv = u - neutral[0], v - neutral[1]
         chroma = np.hypot(du, dv) * np.clip(y / (2.0 * MIN_LIT), 0.0, 1.0)      # the colour of a dark pixel is noise
         # the floor's own colour varies when the white balance is far out (a wall or a block fills the picture)
-        near = lit & (chroma < 2.0 * CHROMA_T)
+        near = lit & (chroma < min(2.0 * CHROMA_T, _own_colour(chroma[lit])))
         coloured_from = max(CHROMA_T, 2.0 * _share(chroma[near], 0.75)) if near.sum() >= 300 else CHROMA_T
         level, light = self.memory[1], None
         if seen:

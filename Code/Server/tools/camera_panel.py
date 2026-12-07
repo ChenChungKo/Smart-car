@@ -117,7 +117,7 @@ def bev_mapper(loc, car_from_camera, body):
     return LiveMapper()
 # 這些程式不用相機，在跑也不必讓出相機
 NOT_CAR_PROGRAMS = {"gy95t_viewer.py", "open_car_imu.py", "battery_monitor.py", "gimbal_power_watch.py",
-                    "camera_panel.py", "map_panel.py", "car_status_panel.py", "imu_live_two.py", "imu_regs.py"}
+                    "camera_panel.py", "map_panel.py", "live_view.py", "car_status_panel.py", "imu_live_two.py", "imu_regs.py"}
 RESUME_AFTER_S = 3.0
 
 
@@ -401,8 +401,32 @@ class CameraPanel:
             self._check_program()
             if not self.program:
                 self._draw()
+            else:
+                self._draw_shared()
         finally:
             self.frame.after(REFRESH_MS, self._tick)
+
+    def _draw_shared(self):
+        """跑車程式自己用著相機：顯示它每 0.5 秒存的雲台和前相機畫面（tools/live_view.py）。"""
+        from live_view import SHARED
+        try:
+            s = json.loads(SHARED.read_text(encoding="utf-8"))
+            files = [Path(s["root"]) / f"live_{n}.jpg" for n in ("gimbal", "front")]
+            stamp = files[0].stat().st_mtime_ns
+            if time.time() - s["t"] > 2.0 or stamp == self._shown:
+                return
+            pics = [cv2.imread(str(f)) for f in files]
+        except (OSError, ValueError, KeyError):
+            return
+        if any(p is None for p in pics):
+            return
+        self._shown = stamp
+        both = np.vstack(pics) if self.h > self.w else np.hstack(pics)
+        k = min(self.w / both.shape[1], self.h / both.shape[0])
+        both = cv2.resize(both, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+        self._img = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(both, cv2.COLOR_BGR2RGB)))
+        self.view.config(image=self._img, text="")
+        self.status.config(text=f"{self.program} 執行中：左 = 雲台相機，右 = 前相機（每 0.5 秒一張）")
 
     def _draw(self):
         feed = self.feed

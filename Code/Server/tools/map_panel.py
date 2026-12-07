@@ -7,6 +7,10 @@
       control.jsonl  每次控制一行：pose = [x, y, 航向(弧度)]（公尺，場地左下角為原點）、sigma_cm、goal …
       maps/*.npy     每 0.5 秒存一次的佔用地圖（log-odds，格子 2 cm，patrol/world.py）
       plans.jsonl    每次規劃一行：path = 規劃的路線
+  建圖 tools/explore_map.py、繞坡道 tools/ramp_lap.py、找坡道 tools/ramp_find.py（tools/live_view.py 的 Live）：
+      /dev/shm/car_live.json  正在跑的那一趟的資料夾、IMU、馬達指令（每 0.1 秒）
+      live.json、live_map.png 正在做什麼、車子位置、軌跡、路線；地圖（跑完後留著最後的畫面）
+      地圖下面的按鈕就是開這些程式（等於在終端機下指令）和停止（等於 Ctrl+C）；關掉視窗也會停止由按鈕開的程式。
 「正在跑」= 最新一趟的 control.jsonl 在 3 秒內有更新。沒有在跑時只顯示空的場地（外框、標籤、起點）。
 """
 from __future__ import annotations
@@ -14,9 +18,13 @@ from __future__ import annotations
 import json
 import math
 import os
+import signal
+import subprocess
+import sys
 import time
 import tkinter as tk
 from pathlib import Path
+from tkinter import messagebox
 
 import cv2
 import numpy as np
@@ -33,6 +41,16 @@ RES_M, OCCUPIED, FREE = 0.02, 0.8, -0.3          # 和 patrol/world.py 相同
 LIVE_S = 3.0
 WALL_M = 0.05
 REFRESH_MS = 200
+SHARED = Path("/dev/shm/car_live.json")
+LIVE_CELL_PX, LIVE_MARGIN_M, LIVE_CELL_M = 4, 0.15, 0.01       # live_map.png（tools/live_view.py SCALE，stop_map 的格子）
+RAMP = (200, 120, 0)
+GUI_LOG = SERVER / "route_follow_debug" / "gui_run.log"
+PROGRAMS = {          # 按鈕：(指令, 開始前的提醒)
+    "開始建圖": (["tools/explore_map.py", "--arm", "--stops", "20", "--no-window"],
+             "車子會自己在場地裡開，邊開邊建圖（約 10 分鐘）。\n\n請確認：\n・裝了電池\n・場地裡只有積木和坡道\n・車子已經放在空地上、不要動它\n\n按「確定」後約 10 秒開始。"),
+    "繞坡道 3 圈": (["tools/ramp_lap.py", "--line", "127", "--arm", "--laps", "3"],
+               "車子會開過坡道、繞回坡道前面，共 3 圈。\n\n請確認：\n・裝了電池\n・場地裡只有積木和坡道，位置和建圖時一樣\n\n"
+               "按「確定」後，等畫面出現「請把車放在坡道前面」，\n再把車拿起來放到坡道前、車頭朝坡道，不動約 6 秒就會開始。")}
 
 # 顏色（BGR，深色主題）
 FLOOR, UNSEEN, SEEN_FREE, OCC = (58, 58, 58), (48, 48, 48), (70, 96, 70), (60, 60, 210)
@@ -49,8 +67,17 @@ class MapPanel:
         self.status = tk.Label(self.frame, text="", fg="#9a9a9a", bg=bg, font=font, anchor="w", justify="left",
                                wraplength=size)
         self.status.pack(fill="x")
-        tk.Label(self.frame, text="橘線 = 走過的軌跡　綠線 = 規劃路線　紅 = 有東西　綠底 = 看過是空的　深灰 = 還沒看過",
+        tk.Label(self.frame, text="橘線 = 走過的軌跡　綠線 = 規劃路線　紅 = 有東西　綠底 = 看過是空的　深灰 = 還沒看過　藍 = 坡道",
                  fg="#777", bg=bg, font=font, anchor="w", justify="left", wraplength=size).pack(fill="x")
+        bar = tk.Frame(self.frame, bg=bg)
+        bar.pack(fill="x", pady=(4, 0))
+        self.proc, self.running, self.message = None, False, ""
+        self.buttons = [tk.Button(bar, text=name, command=lambda n=name: self.start(n)) for name in PROGRAMS]
+        for b in self.buttons:
+            b.pack(side="left", padx=(0, 8))
+        tk.Button(bar, text="■ 停止", command=self.stop, fg="white", bg="#a02020", activebackground="#c03030",
+                  activeforeground="white").pack(side="left")
+        self.frame.bind("<Destroy>", lambda e: self.stop(own=True) if e.widget is self.frame else None)
         self.half = (CAR["body_m"][0] / 2, CAR["body_m"][1] / 2)
         aw, ah = ARENA["arena_size_m"]
         self.aw, self.ah = aw, ah
@@ -61,12 +88,52 @@ class MapPanel:
         self._last_scan = 0.0
         self.frame.after(REFRESH_MS, self._tick)
 
+    # ---- starting and stopping ----------------------------------------------------------------------
+    def start(self, name):
+        from camera_panel import car_program
+        busy = car_program()
+        if busy:
+            messagebox.showinfo("車子程式", f"{busy} 還在跑，請先按「停止」或等它結束。")
+            return
+        args, ask = PROGRAMS[name]
+        if not messagebox.askokcancel(name, ask):
+            return
+        self.message = f"{name}：啟動中…"
+        GUI_LOG.parent.mkdir(exist_ok=True)
+        with open(GUI_LOG, "w", encoding="utf-8") as log:
+            self.proc = subprocess.Popen([sys.executable, *args], cwd=SERVER, stdout=log, stderr=subprocess.STDOUT,
+                                         stdin=subprocess.DEVNULL, start_new_session=True)
+        self._reset(None)
+
+    def stop(self, own=False):
+        """等於在那支程式按 Ctrl+C。own：只停由這裡開的。"""
+        pid = self.proc.pid if self.proc is not None and self.proc.poll() is None else None
+        if pid is None and not own and self._fresh(self._shared()):
+            pid = self._shared()["pid"]
+        if pid is not None:
+            try:
+                os.kill(pid, signal.SIGINT)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _shared() -> dict:
+        try:
+            return json.loads(SHARED.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    @staticmethod
+    def _fresh(s) -> bool:
+        return bool(s) and time.time() - s["t"] < LIVE_S and Path(f"/proc/{s['pid']}").exists()
+
     # ---- following a run ---------------------------------------------------------------------------
     def _reset(self, run):
         self.run = run
         self.ctrl_pos = self.plan_pos = 0
         self.trail, self.pose, self.row, self.path = [], None, None, None
         self.log, self.map_name = None, None
+        self.live, self.live_stamp, self.map_stamp, self.cells = None, None, None, None      # live.json 的內容、live_map.png
         self.dirty = True
 
     def _live_run(self):
@@ -101,7 +168,48 @@ class MapPanel:
                 pass
         return rows, pos + end + 1
 
+    def _poll_live(self) -> bool:
+        """建圖、繞坡道、找坡道：正在跑，或剛跑完（留著最後的畫面）。"""
+        if self.proc is not None and self.proc.poll() is not None:
+            if self.proc.returncode and self.live is None:           # 還沒開始就停了：顯示原因
+                lines = GUI_LOG.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+                self.message = "沒有開始：" + (lines[-1][:120] if lines else "不明原因")
+            self.proc, self.dirty = None, True
+        s = self._shared()
+        running = self._fresh(s)
+        if running != self.running:
+            self.running, self.dirty = running, True
+        if running and (self.run is None or str(self.run) != s["root"]):
+            self._reset(Path(s["root"]))
+            self.message = ""
+        if not running and self.live is None:
+            return False
+        if running:
+            self.row = dict(pwm=s["pwm"], armed=True) if s.get("pwm") else None
+        else:
+            self.row = None
+        try:
+            t = (self.run / "live.json").stat().st_mtime_ns
+            if t != self.live_stamp:
+                self.live = json.loads((self.run / "live.json").read_text(encoding="utf-8"))
+                self.live_stamp, self.dirty = t, True
+                self.pose, self.trail = self.live["pose"], [q[:2] for q in self.live["trail"]]
+                self.path = ([self.pose[:2]] if self.pose and self.live["path"] else []) + [q[:2] for q in self.live["path"]]
+            t = (self.run / "live_map.png").stat().st_mtime_ns
+            if t != self.map_stamp:
+                m = cv2.imread(str(self.run / "live_map.png"))[LIVE_CELL_PX // 2::LIVE_CELL_PX, LIVE_CELL_PX // 2::LIVE_CELL_PX]
+                cells = np.full(m.shape, UNSEEN, np.uint8)
+                cells[(m == 254).all(2)] = SEEN_FREE
+                cells[(m == 0).all(2)] = OCC
+                cells[(m == RAMP).all(2)] = RAMP
+                self.cells, self.map_stamp, self.dirty = cells, t, True
+        except (OSError, ValueError, TypeError):
+            pass                           # 還沒寫，下次再讀
+        return running or self._live_run() is None
+
     def _poll(self):
+        if self._poll_live():
+            return
         now = time.monotonic()
         if now - self._last_scan > 1.0:
             self._last_scan = now
@@ -146,7 +254,14 @@ class MapPanel:
         img = np.full((S, S, 3), 30, np.uint8)
         x0, y0 = self.px(0, self.ah)
         x1, y1 = self.px(self.aw, 0)
-        if self.log is not None:
+        if self.cells is not None:
+            ny, nx = self.cells.shape[:2]
+            a = self.px(-LIVE_MARGIN_M, ny * LIVE_CELL_M - LIVE_MARGIN_M)
+            b = self.px(nx * LIVE_CELL_M - LIVE_MARGIN_M, -LIVE_MARGIN_M)
+            to = np.array([[(b[0] - a[0]) / nx, 0, a[0]], [0, (b[1] - a[1]) / ny, a[1]]], float)
+            img = cv2.warpAffine(self.cells, to, (S, S), flags=cv2.INTER_NEAREST, borderValue=(30, 30, 30))
+            img[:y0] = 30; img[y1 + 1:] = 30; img[:, :x0] = 30; img[:, x1 + 1:] = 30
+        elif self.log is not None:
             nx, ny = self.log.shape
             cells = np.empty((ny, nx, 3), np.uint8)
             log = self.log.T[::-1]
@@ -204,6 +319,11 @@ class MapPanel:
         if "home" in ARENA:
             hx, hy = ARENA["home"][:2]
             cv2.drawMarker(img, self.px(hx, hy), (180, 180, 180), cv2.MARKER_CROSS, 10, 1, cv2.LINE_AA)
+        if self.live is not None and self.live.get("ramp"):
+            rx0, ry0, rx1, ry1 = self.live["ramp"]
+            cv2.rectangle(img, self.px(rx0, ry1), self.px(min(rx1, self.aw), ry0), RAMP, 2)
+        if self.live is not None and self.live.get("goal"):
+            cv2.circle(img, self.px(*self.live["goal"][:2]), 6, PLAN, 2, cv2.LINE_AA)
         if self.path:
             cv2.polylines(img, [np.array([self.px(q[0], q[1]) for q in self.path], np.int32)], False, PLAN, 2, cv2.LINE_AA)
         if len(self.trail) > 1:
@@ -237,6 +357,14 @@ class MapPanel:
             self.frame.after(REFRESH_MS, self._tick)
 
     def _status_text(self) -> str:
+        if self.live is not None:
+            v = self.live
+            txt = ("" if self.running else "（已結束）") + v["doing"] + (f"　{v['why']}" if v["why"] else "")
+            if self.pose:
+                txt += f"\nx {self.pose[0] * 100:.0f} cm  y {self.pose[1] * 100:.0f} cm  航向 {math.degrees(self.pose[2]):+.0f}°"
+            return txt
+        if self.message:
+            return self.message
         if self.run is None:
             return "沒有車子程式在跑：只顯示場地（藍、灰 = 牆的實際顏色，白框 = 標籤和編號，十字 = 起點）"
         r = self.row or {}

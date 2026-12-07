@@ -45,6 +45,7 @@ MIN_THING_CELLS = 12   # a thing inside is at least this many occupied cells (1 
 PIVOT_M = 0.094        # the gimbal's pan axis ahead of the car centre (car_nav.json gimbal_tags)
 BIN_DEG = 1.0
 HIDDEN_PAST_M = 0.03   # floor this far beyond the first standing cell of a direction is hidden from that stop
+NEARER_SHARE, NEARER_MAX_M, NEARER_GAP_M = 0.6, 0.30, 0.02     # fuse: a look from this share of the distance, this near, overrules
 SPECK = 4              # SLAM-look cleaning: occupied groups under this many cells are noise
 ISLAND = 30            # ... and free groups under this many cells
 SLOPE_NEAR_M = 0.10    # a thing within this of where the car stood leaning is (at least partly) a slope it can drive on
@@ -127,15 +128,23 @@ def unpack(s: dict, key: str) -> np.ndarray:
 
 
 def fuse(grid, stops: list[dict]) -> np.ndarray:
-    evidence = np.zeros((grid.ny, grid.nx), np.float32)
+    """What every look says of a cell, added up; but what one claims to stand where a much nearer look saw floor, with the foot
+    NEARER_GAP_M or more beyond, is left out (a foot read from 40 cm is drawn up to 3 cm too near; layout A, 2 maps: 14 false
+    cells less, 1 true one)."""
+    evidence = np.zeros((grid.ny, grid.nx))
+    looks, nearest = [], np.full((grid.ny, grid.nx), np.inf)
     for s in stops:
         d = np.hypot(grid.x - s["pose"][0], grid.y - s["pose"][1])
         free = unpack(s, "free")
         if "shadow" in s:
             free &= ~s["shadow"]
-        evidence += (distance_weight(d) * (W_OCC * unpack(s, "occ") + W_SONIC * unpack(s, "sonic"))
-                     - W_FREE * free_weight(d, foot_gap(s)) * free)
-    return evidence
+        looks.append((s, d, free))
+        near = free & (d <= NEARER_MAX_M) & (foot_gap(s) >= NEARER_GAP_M)
+        nearest[near] = np.minimum(nearest[near], d[near])
+    for s, d, free in looks:
+        stands = distance_weight(d) * (W_OCC * unpack(s, "occ") + W_SONIC * unpack(s, "sonic"))
+        evidence += np.where(nearest <= NEARER_SHARE * d, 0.0, stands) - W_FREE * free_weight(d, foot_gap(s)) * free
+    return evidence.astype(np.float32)
 
 
 def behind(grid, standing: np.ndarray, pose) -> np.ndarray:

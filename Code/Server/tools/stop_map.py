@@ -44,6 +44,9 @@ MARGIN = 0.15                 # the grid reaches this far past the arena (the wa
 TRUST_M = {"gimbal": 0.50, "front": 0.30}   # free is believed this near the camera (front: 6.9 cm high, 1 px = 1.3 cm at 40 cm)
 SONIC_HALF_DEG = 8.0
 SONIC_MAX_M = 1.0             # echoes farther than this are not used
+STRONG_CHROMA, STRONG_ROWS = 0.30, 5      # going out along a column, this many rows this far off the floor's colour: nothing beyond is
+                              # free, whatever the foot detector makes of it (a ramp's low side was passed over as a flat stain
+                              # and its pale top taken for the floor; a wall's mirror image is fainter)
 PLAN_M = 0.50                 # how far past the body a heading is judged
 HEADINGS = np.arange(-180, 180, 5)
 DANGER_M = 0.02
@@ -83,7 +86,8 @@ def to_world(pose, pts: np.ndarray) -> np.ndarray:
 def camera_view(grid: Grid, cam, floor: Floor, img, pan: float, tilt, pose, trust: float):
     """(free, occupied) cell masks of one picture."""
     free, occ = grid.empty(), grid.empty()
-    cols, rows = cam.feet(img)
+    cols, rows, _tops, _kinds, sc = cam.feet(img, full=True)
+    strong = cv2.erode((sc.chroma > STRONG_CHROMA).astype(np.uint8), np.ones((STRONG_ROWS, 1), np.uint8), anchor=(0, STRONG_ROWS - 1)) > 0
     pts = floor.car_points(pan, tilt)
     m = cam.mount(pan)
     rng = np.hypot(pts[..., 0] - m["x_m"], pts[..., 1] - m["y_m"])
@@ -100,6 +104,7 @@ def camera_view(grid: Grid, cam, floor: Floor, img, pan: float, tilt, pose, trus
         top = d + 1 if d >= 0 else int(cam.horizon[i]) + 1
         r = np.arange(b, top - 1, -1)                   # from the nearest floor outwards
         good = ok[r, i] & (rng[r, i] < trust)
+        good &= ~strong[r, i]
         stop = np.flatnonzero(~good)
         r = r[:stop[0]] if len(stop) else r
         if len(r) >= 2:

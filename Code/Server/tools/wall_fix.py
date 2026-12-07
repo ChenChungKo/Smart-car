@@ -25,6 +25,10 @@ SQUARE_DEG = 15.0     # an echo counts for a wall when the ultrasonic looks this
 GATE_M = 0.10         # ... and puts the car within this of the tags' pose: else it came off a block in front of the wall
 
 
+FAR_M, FAR_GATE_M = 0.60, 0.04     # walls farther than FAR_M: the beam is wide there and finds other things (2026-12-07: 80 cm off a
+                      # block beside the way to the wall put the car 7 cm off)
+
+
 def wall_echoes(obs: dict, pose, arena) -> list[tuple[str, int, float, float]]:
     """[(wall, axis 0 x / 1 y, that coordinate of the car's centre m, echo m)], the nearest wall first."""
     yaw, out = pose[2], []
@@ -44,7 +48,7 @@ def wall_echoes(obs: dict, pose, arena) -> list[tuple[str, int, float, float]]:
     return sorted(out, key=lambda q: q[3])
 
 
-def wall_pose(folder: Path, obs: dict, arena) -> dict | None:
+def wall_pose(folder: Path, obs: dict, arena, far_gate: float = FAR_GATE_M) -> dict | None:
     """dict(pose (x, y, yaw), walls {axis: (wall, echo m)}, res_px, tags_pose) of a stop (rig.capture's folder and obs, with
     "imu"); an axis no wall gives keeps the tags'. None without a tags' pose to start from or tags for the heading."""
     start = place_pose(obs)
@@ -58,7 +62,7 @@ def wall_pose(folder: Path, obs: dict, arena) -> dict | None:
     for _ in range(3):                       # the echoes' geometry needs the heading, the heading's fit the position
         at, walls = [start[0], start[1]], {}
         for wall, axis, c, d in wall_echoes(obs, pose, arena):
-            if axis not in walls and abs(c - start[axis]) <= GATE_M:
+            if axis not in walls and abs(c - start[axis]) <= (GATE_M if d <= FAR_M else far_gate):
                 at[axis], walls[axis] = c, (wall, d)
         t = gcam.tilt_from_tags(imgs, (*at, pose[2]), sm.TAG_CORNERS, prior)
         if t is None:

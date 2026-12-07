@@ -151,6 +151,8 @@ class Reader(threading.Thread):
     def __init__(self, port, baud, model="95t"):
         super().__init__(daemon=True)
         self.model = model
+        self.port, self.baud = port, baud
+        self.program, self._found, self._checked, self._turned = "", "", 0.0, None
         self.ser = serial.Serial(port, baud, timeout=0.1)
         self.buf = bytearray()
         self.latest = None
@@ -212,8 +214,55 @@ class Reader(threading.Thread):
         # 讀寄存器 0x07 一個: A4 03 07 01 SUM (收到後由 run 迴圈還原串流)
         self._send(b"\xA4\x03\x07\x01")
 
+    def _car_program(self):
+        """車上正在跑的跑車程式（它也要讀這顆 IMU，兩邊同時讀會各拿到一半資料）；每秒查一次。"""
+        now = time.monotonic()
+        if now - self._checked >= 1.0:
+            self._checked = now
+            try:
+                from camera_panel import car_program
+                self._found = car_program()
+            except Exception:  # noqa: BLE001  別的電腦沒有
+                self._found = ""
+        return self._found
+
+    def _from_program(self):
+        """跑車程式讀到的 IMU（tools/live_view.py 每 0.1 秒寫一次，在記憶體裡）。"""
+        import json
+        try:
+            with open("/dev/shm/car_live.json", encoding="utf-8") as f:
+                s = json.load(f)
+        except (OSError, ValueError):
+            return
+        if time.time() - s["t"] > 1.0 or not s.get("imu"):
+            return
+        deg, t = s["turned"]
+        with self.lock:
+            if self._turned is not None and 0.0 < t - self._turned[1] < 2.0:
+                self.gyro_heading = (self.gyro_heading - (deg - self._turned[0] - self.gyro_bias[2] * (t - self._turned[1]))) % 360
+            if self._turned is None or t != self._turned[1]:
+                self._turned = (deg, t)
+                self.latest = {**{k: None for k in MODELS[self.model]["fields"] if k != "ang"}, **s["imu"]}
+                self.frames += 1
+
     def run(self):
         while self.running:
+            other = self._car_program()
+            if other and not self.program:                # 讓出序列埠
+                self.program, self._turned = other, None
+                self.ser.close()
+            if self.program:
+                if other:
+                    self._from_program()
+                    time.sleep(0.05)
+                    continue
+                try:
+                    self.ser = serial.Serial(self.port, self.baud, timeout=0.1)
+                except (serial.SerialException, OSError):
+                    time.sleep(1.0)
+                    continue
+                self.buf.clear()
+                self.program, self._gt = "", None
             now = time.time()
             if self.cfg is None and self.frames and now - self._last_req > 0.5:
                 self._last_req = now
@@ -1105,6 +1154,8 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
         if mp is None or mp.run is None:
             return None, None
         from map_panel import KIND
+        if mp.live is not None:
+            return ("跑車程式" if mp.running else None), mp.row
         return KIND.get(mp.run.parent.name, "執行中"), mp.row
 
     try:
@@ -1124,7 +1175,7 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
             return
         root.update_idletasks()
         size = min(btn_slot.winfo_reqwidth(),
-                   left.winfo_reqheight() - btn_slot.winfo_reqheight() - info_btn.winfo_reqheight() - 50, 620)
+                   left.winfo_reqheight() - btn_slot.winfo_reqheight() - info_btn.winfo_reqheight() - 110, 620)
         if size < 200:
             return
         map_box["panel"] = MapPanel(right, size, bg, fg, ("Consolas", 9 if small else 10))

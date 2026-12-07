@@ -103,6 +103,7 @@ class Mapper:
         self.stops: list[dict] = []
         self.known = np.zeros((self.grid.ny, self.grid.nx), np.float32)   # W_KNOWN where the body has been
         self.inside = (self.grid.x > 0) & (self.grid.x < arena_m[0]) & (self.grid.y > 0) & (self.grid.y < arena_m[1])
+        self.base = 0.0                  # evidence of a map read from a file, under the stops'
         self.evidence = None
         self.seen = None
         self.ramp = np.zeros((self.grid.ny, self.grid.nx), np.float32)   # m above the floor where the car drove tilted
@@ -148,7 +149,7 @@ class Mapper:
         ev = smap.fuse(self.grid, used)
         for s in used:
             s["shadow"] = smap.behind(self.grid, ev >= smap.SURE, s["pose"])
-        ev = smap.fuse(self.grid, used)
+        ev = smap.fuse(self.grid, used) + self.base
         self.evidence = np.where(self.ramp_mask, np.maximum(ev, 2.0 * smap.SURE), ev - self.known)
         self.seen = (self.known > 0) | self.ramp_mask
         for s in used:
@@ -197,14 +198,15 @@ class Planner:
                 ks.append([np.where(facing, np.minimum(need, adds) / need, 0.0).astype(np.float32) for need in NEED_BINS])
             self.kernels.append((h, ks))
 
-    def gain(self, need: np.ndarray, stops=(), occ: np.ndarray | None = None):
+    def gain(self, need: np.ndarray, stops=(), occ: np.ndarray | None = None, may=None):
         """Per cell: how much the best-facing sweep there would settle (cells' worth; a cell that is free or occupied
         once its evidence reaches SURE counts 1 when the look gives it all it still needs, a share otherwise), and that
         heading. `need`: per cell the evidence still missing (0 = decided). `occ`: the map's occupied cells. A look
         adds what free_model.json says it is worth there: floor beside a thing seen from 40 cm stays undecided and is
         worth going nearer to, as never-seen floor is.
         Near a stop already made (REPEAT_M), facing within REPEAT_DEG of it, nothing counts: that look would see again
-        what it saw, and what it did not see from there (behind a block) it would not see this time either."""
+        what it saw, and what it did not see from there (behind a block) it would not see this time either.
+        `may`: may(heading) the cells it may stand on facing that way (default: any)."""
         if occ is not None and occ.any() and len(self.gap_edges) > 1:
             gb = smap.bin_of(cv2.distanceTransform((~occ).astype(np.uint8), cv2.DIST_L2, 5) * sm.CELL, self.gap_edges)
         else:
@@ -227,6 +229,8 @@ class Planner:
                 if abs(math.degrees(wrap(h - st["pose"][2]))) <= REPEAT_DEG:
                     same |= np.hypot(g_.x - st["pose"][0], g_.y - st["pose"][1]) <= REPEAT_M
             g[same] = 0.0
+            if may is not None:
+                g[~may(h)] = 0.0
             better = g > best
             best[better], head[better] = g[better], h
         return best, head
@@ -553,6 +557,19 @@ def replay(layout: str, sweep: str = "full") -> None:
 
 # ---------------------------------------------------------------- on the car
 
+SPEED_AT_V = (7.1, 1.064, 0.167)      # V, speed / car_nav.json's there, more per V: 84 drives of 24 cm and more on 2026-12-07, 7.0-8.0 V,
+SPEED_LIMITS = (0.95, 1.25)           # each within 6% (1 sigma) of it
+
+
+def speed_scale(volts: float | None) -> float:
+    """How much faster than car_nav.json's forward_mps the car drives on this battery (timed drives: a full one took it 57 cm for
+    45). Where it starts from; every drive the tags measure then corrects it (Car.learn)."""
+    if volts is None or volts < 6.0:                 # no battery: nothing drives
+        return 1.0
+    at, there, per_v = SPEED_AT_V
+    return min(max(there + per_v * (volts - at), SPEED_LIMITS[0]), SPEED_LIMITS[1])
+
+
 class Car:
     """Wheels and gyro, for the two moves the explorer makes: turn on the spot, drive straight."""
 
@@ -567,7 +584,10 @@ class Car:
         self.left = np.array([-t, -t, t, t], float)
         self.rate = math.radians(0.5 * (float(self.motion["turn_left_dps"]) + float(self.motion["turn_right_dps"])))
         self.coast = math.radians(2.0)
-        self.scale = 1.0          # driving speed / car_nav.json's, learned from the tags after every drive
+        from safe_surround_cruise import read_battery_voltage
+        volts = read_battery_voltage()
+        self.scale = speed_scale(volts)      # driving speed / car_nav.json's; then learned from the tags after every drive
+        print(f"battery {volts} V: speed x{self.scale:.2f} to begin with", flush=True)
         self.track: RampTrack | None = None
         imu = Gy95t(rig.car["imu"].get("port")).start()
         self.imu = imu
@@ -581,16 +601,18 @@ class Car:
         if std > 0.3:
             raise SystemExit(f"the car was not still while the gyro bias was measured (noise {std:.2f} deg/s)")
         print(f"gyro z bias {bias:+.3f} deg/s (noise {std:.3f})", flush=True)
-        self.motor = None
+        self.motor, self.pwm = None, [0, 0, 0, 0]
         if arm:
             from motor import Ordinary_Car
             self.motor = Ordinary_Car()
 
     def send(self, pwm) -> None:
+        self.pwm = [int(v) for v in pwm]             # for the window
         if self.motor is not None:
             self.motor.set_motor_model(*(int(v) for v in pwm))
 
     def stop(self) -> None:
+        self.pwm = [0, 0, 0, 0]
         if self.motor is not None:
             try:
                 self.motor.set_motor_model(0, 0, 0, 0)
@@ -793,16 +815,23 @@ def explore(opts) -> None:
     size = tuple(float(v) for v in arena["arena_size_m"])
     mapper, planner = Mapper(size), Planner(sm.Grid(), sm.BODY)
     half_l = sm.BODY[0] / 2.0
-    rig = Rig(opts.step)
-    car = None
     import os
+    from live_view import Live, in_chinese, viewer_open
+    live, end = Live(root, window=False), "建圖完成"
+    live.doing("開啟相機、IMU、超音波")
+    try:
+        rig = live.rig = Rig(opts.step)
+    except BaseException as exc:
+        live.close(f"相機打不開：{exc}")
+        raise
+    car = None
     # Qt aborts the whole program (no exception) when there is no display: only open a window where there is one
-    window = None if opts.no_window or not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) else "explore map"
+    window = None if opts.no_window or viewer_open() or not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) else "explore map"
     events, trail = [], []
     start_pose, pose, dr_moves = None, None, 0
     t_end = time.monotonic() + opts.minutes * 60.0
     try:
-        car = Car(rig, opts.arm)
+        car = live.car = Car(rig, opts.arm)
         if opts.arm:
             from safe_surround_cruise import read_battery_voltage
             v = read_battery_voltage()
@@ -831,6 +860,7 @@ def explore(opts) -> None:
                     why = f"worth (cm^2) {w['worth_cm2']}, for the tags {w['for_tags']}, tags {w['tags']}"
                 say(f"\nstop {place}: looking ({len(pans)} pans: {' '.join(f'{p:+.0f}' for p in pans)}; {why}) ...")
                 t0 = time.monotonic()
+                live.doing(f"第 {looks} 站：停下來看四周（雲台 {len(pans)} 個角度）", f"最多 {opts.stops} 站")
                 att = stand(car, rig)
                 obs = rig.capture(root / place, pans)
                 if att is not None:
@@ -847,6 +877,7 @@ def explore(opts) -> None:
                 raise SystemExit("no pose from the tags where it starts")
             elif dr_moves > POSE_FROM_DR_MOVES:
                 say("  no tags here and none at the stop before: the pose is not known well enough to go on")
+                end = "停下來了：看不到定位標籤"
                 break
             else:
                 say("  no tags here: the dead-reckoned pose is used")
@@ -855,8 +886,10 @@ def explore(opts) -> None:
                 mapper.stood(pose, planner.turn_r + START_EXTRA_M)       # the car was put with this clear
             mapper.stood(pose)
             trail.append(pose)
+            live.put(pose=pose, trail=list(trail), path=[], goal=None)
             if looking:
                 t0 = time.monotonic()
+                live.doing(f"第 {looks} 站：把看到的加進地圖")
                 stop = stop_from(run, place, [float(k) for k in obs["pans"]], pose)
                 stop["pose"] = pose if got is None else stop["pose"]
                 mapper.add(stop)
@@ -875,6 +908,10 @@ def explore(opts) -> None:
             free, occ, unk = mapper.classes()
             share = lambda m: 100.0 * (m & mapper.inside).sum() / mapper.inside.sum()
             say(f"  map: free {share(free):.0f}%, occupied {share(occ):.0f}%, unknown {share(unk):.0f}% of the arena; plan: {plan_text(plan)}")
+            live.map(mapper)
+            live.put(goal=[float(v) for v in plan["goal"][:2]] if plan.get("goal") is not None else None,
+                     path=[[float(v) for v in q[:2]] for q in (plan["path"] if plan.get("path") is not None else [])])
+            live.doing("決定下一步", f"空地 {share(free):.0f}%，有東西 {share(occ):.0f}%，還不知道 {share(unk):.0f}%" + ("；正在回起點" if homing else ""))
             events.append(dict(place=place, pose=pose, tags=got is not None, plan={k: v for k, v in plan.items() if k != "path"}))
             img = draw(mapper, plan, trail, f"{run} stop {place}: {plan_text(plan)[:110]}")
             cv2.imwrite(str(root / f"map_{place}.png"), img)
@@ -900,6 +937,7 @@ def explore(opts) -> None:
                 say(f"  plan: {plan_text(plan)}")
             if plan["kind"] in ("refused", "no way home"):
                 say("  stops here: " + plan_text(plan))
+                end = "停下來了：找不到安全的路" + ("回起點" if homing else "去下一站")
                 break
             if homing and plan["kind"] == "look":
                 car.turn(wrap(start_pose[2] - pose[2]))
@@ -909,6 +947,7 @@ def explore(opts) -> None:
             if plan["kind"] == "shift":
                 if plan["pan"] is not None:
                     rig.point(plan["pan"])
+                live.doing(f"平移 {plan['d'] * 100:.0f} cm")
                 done, dyaw, why = car.slide(plan["way"], plan["d"], planner.half)
                 off = {"forward": 0.0, "left": 90.0, "right": -90.0, "back": 180.0}[plan["way"]]
                 a = wrap(pose[2] + dyaw / 2.0 + math.radians(off))
@@ -922,10 +961,12 @@ def explore(opts) -> None:
                 slid = why is None             # stopped by the ultrasonic: something new is there, look again
                 mapper.update()
                 continue
+            live.doing("轉向下一站")
             turned = car.turn(wrap(plan["yaw"] - pose[2]))
             pose = (pose[0], pose[1], wrap(pose[2] + turned))
             if plan["kind"] == "move":
                 rig.point(0.0)
+                live.doing(f"前進 {plan['d'] * 100:.0f} cm")
                 done, dyaw, why = car.slide("forward", plan["d"], planner.half)
                 yaw = wrap(pose[2] + dyaw / 2.0)
                 met = car.track if why and why.startswith("a slope") else None
@@ -942,6 +983,8 @@ def explore(opts) -> None:
                 mapper.drove(pose, new)
                 trail.append(new)
                 pose, dr_moves = new, dr_moves + 1
+                live.put(pose=pose, trail=list(trail))
+                live.doing("停下來定位")
                 # where it really is, from the tags, before anything else (the drive is timed: it may have run long)
                 start_of_drive = trail[-2]
                 arrive = root / f"{place}_arrive"
@@ -967,7 +1010,17 @@ def explore(opts) -> None:
             mapper.update()
     except KeyboardInterrupt:
         say("stopped with Ctrl+C")
+        end = "已手動停止"
+    except SystemExit as exc:
+        end = "停下來了：" + in_chinese(str(exc))
+        raise
+    except Exception as exc:
+        end = f"程式出錯停止：{exc}"
+        raise
     finally:
+        if car is not None:
+            car.stop()
+        live.close(end)
         if car is not None:
             car.close()
         rig.close()

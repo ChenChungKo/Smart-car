@@ -25,6 +25,7 @@ from scene_capture import SONIC_FRESH_S, csi_fresh, steady_pair
 WAY_HALF_M = 0.11        # foot points this far to either side of straight ahead make the line (the car is 8.5 cm to a side)
 COVER_M = 0.08           # the line must reach this far to both sides: the ramp must carry both wheels
 MIN_COLUMNS = 8
+UNDER_SHARE = 0.25       # with more of the columns covered down to the car's own body, its foot is under the picture
 LINE_RMS_M = 0.010       # worse is no straight edge
 MAX_FOOT_M = 0.40        # ahead of the car's centre: farther feet are not judged, go nearer (1 px is over 1 cm there)
 SQUARE_DEG = 15.0        # further off square than this the echo of a face may go elsewhere: turn to it first
@@ -36,6 +37,9 @@ RISE_BY_M = 0.11         # past the foot: the pitch must be up by here (explore_
 CLIMB_M = 0.20           # past the foot: the slope stop (5 deg for 0.1 s) came at 13-14 cm
 BACK_SHORT_M = 0.01      # backing ends this much short of where the drive began (a wall may be right behind it)
 DRIVE_OFF_DEG = 5.0      # a heading further off square than this is turned first
+
+ENDS_FROM_M = 0.18       # foot_ends: nearer, the car's red guards cover the line's ends
+ENDS_STEP = 15.0         # ... and less colour (Lab a, b) across the line than this is no edge (the ramp: 35-43)
 
 CHECK_DEG = 5            # Tilt: the picture is compared after every so many servo degrees
 MOVED_SHARE = 0.4        # ... and must have moved at least this share of them (px from the lens's focal length)
@@ -115,8 +119,8 @@ def foot_ahead(cam, img) -> dict | None:
     seen = way & ~under
     if way.sum() < MIN_COLUMNS:
         return None
-    if seen.sum() < MIN_COLUMNS:
-        return dict(foot_m=None)
+    if seen.sum() < MIN_COLUMNS or (way & under).sum() > UNDER_SHARE * way.sum():      # (what the others show is its upper edge: 2 cm
+        return dict(foot_m=None)                                                       # before the ramp's dark side it read 5)
     x, y = p[seen, 0], p[seen, 1]
     keep = np.ones(len(x), bool)
     for _ in range(4):
@@ -147,6 +151,38 @@ def edge_behind(cam, img, pose, x_from: float, x_to: float, edge_y: float) -> fl
     at = float(np.median(dy[on]))
     near = np.abs(dy[on] - at) < 0.01
     return edge_y - float(np.mean(dy[on][near])) if near.mean() >= 0.6 else None
+
+
+def foot_ends(cam, img, foot: dict, reach_m: float = 0.25) -> tuple[float | None, float | None]:
+    """How far the thing at this foot line (foot_ahead) reaches to the right (-) and left (+) of straight ahead (m): the colour
+    1-2 cm beyond the line against 1-2 cm before it, from the middle outwards until they are alike. None: not within reach_m, or
+    the car's own red guards are in the way (nearer than ENDS_FROM_M). In front of the ramp, 3 places: its left end +-0.3 cm."""
+    if foot["foot_m"] < ENDS_FROM_M:
+        return None, None
+    a, scale = math.radians(foot["off_deg"]), img.shape[1] / fc.WIDTH
+    n, t = np.array([math.cos(a), math.sin(a)]), np.array([-math.sin(a), math.cos(a)])
+    us = np.arange(-reach_m, reach_m + 1e-6, 0.0025)
+    lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+
+    def colour(lo: float, hi: float) -> np.ndarray:
+        rows = []
+        for d in np.arange(lo, hi + 1e-6, 0.0025):
+            at = np.array([foot["foot_m"], 0.0]) + us[:, None] * t + d * n
+            px = (cam.pixels(np.column_stack([at, np.zeros(len(at))]), 0.0) * scale).astype(np.float32)
+            rows.append(cv2.remap(lab, px[None, :, 0], px[None, :, 1], cv2.INTER_LINEAR)[0, :, 1:].astype(float))
+        return np.mean(rows, axis=0)
+    step = np.linalg.norm(colour(0.008, 0.02) - colour(-0.02, -0.008), axis=1)
+    mid = len(us) // 2
+    full = float(np.median(step[np.abs(us) <= 0.05]))
+    if full < ENDS_STEP:
+        return None, None
+    out = []
+    for side in (-1, 1):
+        i = mid
+        while 0 <= i < len(us) and step[i] > 0.5 * full:
+            i += side
+        out.append(float(us[i]) if 0 <= i < len(us) else None)
+    return out[0], out[1]
 
 
 def judge(foot: dict | None, level_cm: float | None, down_cm: float | None) -> tuple[str, str]:
@@ -201,7 +237,7 @@ def look_ahead(rig, fcam) -> dict:
     return out
 
 
-def climb(car, foot_m: float, half) -> dict:
+def climb(car, foot_m: float, half, back_short: float = BACK_SHORT_M) -> dict:
     """Look 3: drive on over the foot line foot_m ahead of the car's centre until the IMU has it on a slope, then back down;
     if the nose does not rise in time, stop and back off. The ultrasonic, straight ahead and level, stays the stop for what
     is beyond. dict(slope bool, why, drove_m, backed_m, pitch_deg max)."""
@@ -211,7 +247,7 @@ def climb(car, foot_m: float, half) -> dict:
     slope = bool(why and why.startswith("a slope"))
     if slope:
         backed, _d = car.back_to_floor(track.x)
-        rest = track.x - backed - BACK_SHORT_M       # level again with the nose still over the slope: on to where it began
+        rest = track.x - backed - back_short       # level again with the nose still over the slope: on to where it began
         if rest > 0.0:
             backed += car.slide("back", rest, half)[0]
     else:
