@@ -4,6 +4,9 @@
     python3 tools/ramp_test.py                      # dry run: the poses and the IMU only, nothing drives
     python3 tools/ramp_test.py --arm --dist 30      # 30 cm forward (up the ramp's first wedge)
     python3 tools/ramp_test.py --arm --dist 30 --back   # 30 cm backward (down again)
+    python3 tools/ramp_test.py --arm --align 127 --over --dist 130 --wait-start-y 30   # waits for the car to be put in
+                                                    # front of the ramp, aligns itself (x = 127 cm, +90 deg), drives over
+    python3 tools/ramp_test.py --arm --meet --dist 40   # as the explorer meets a slope: stop, back down, mark it
 
 Put the car square to the ramp's end, on its centre line, the nose a few cm before the wedge. The ramp is 25 cm wide and
 the car 17: 4 cm each side, so a heading off by 3 deg over 75 cm puts a wheel over its 7.5 cm high side. The drive
@@ -28,10 +31,74 @@ import numpy as np
 SERVER = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(SERVER), str(SERVER / "tools")]
 from aruco_localizer import imu_tilt  # noqa: E402
-from explore_map import MIN_BATTERY_V, Car, stand  # noqa: E402
+from explore_map import MIN_BATTERY_V, SONIC_EXTRA_M, Car, stand  # noqa: E402
+from ramp_track import RampTrack  # noqa: E402
 from route_common import HOLD_FULL_DEG, HOLD_MAX  # noqa: E402
 
 OUT = SERVER / "route_follow_debug"
+ALIGN_PANS = [-90.0, 0.0, 15.0, 30.0, 45.0, 60.0, 75.0, 90.0]   # the right wall and the one ahead; the tags for the heading
+ALIGN_M = 0.01           # nearer the line than this is on it (the ramp leaves the car 4 cm each side)
+ALIGN_TURN_DEG = 3.0     # a heading further off than this is turned (Car.turn does no less); the drive steers the rest
+ALIGN_MAX_M, ALIGN_MAX_DEG = 0.06, 12.0      # further off than this was not put in front of the ramp: no drive
+ALIGN_GAP_M = 0.015      # no correction that brings a corner of the body nearer a wall than this
+
+
+def align(rig, car, root: Path, line_x: float, arm: bool, say) -> float | None:
+    """Onto the line x = line_x (m) heading +90 deg, measured by wall_fix.wall_pose: turn, strafe, measure again.
+    Returns the heading still off (rad, + = the car points left of it) once on it, else None."""
+    import stop_map as sm
+    from wall_fix import wall_gap, wall_pose
+    sm.init()
+    arena = tuple(float(v) for v in rig.arena["arena_size_m"])
+    half = (sm.BODY[0] / 2.0, sm.BODY[1] / 2.0)
+    for n in range(1, 5):
+        folder = root / f"align{n}"
+        att = stand(car, rig)
+        obs = rig.capture(folder, ALIGN_PANS)
+        obs["imu"] = att
+        (folder / "obs.json").write_text(json.dumps(obs) + "\n", encoding="utf-8")
+        w = wall_pose(folder, obs, arena)
+        if w is None or 0 not in w["walls"]:
+            say(f"align {n}: no echo off a side wall agrees with the tags: no drive")
+            return None
+        x, y, yaw = w["pose"]
+        side, off = x - line_x, (yaw - math.pi / 2 + math.pi) % (2 * math.pi) - math.pi        # + = right of the line
+        tx, ty, tyaw = w["tags_pose"]
+        say(f"align {n}: walls+tags+IMU x={x * 100:.1f} y={y * 100:.1f} cm h={math.degrees(yaw):.1f} deg (tags alone "
+            f"{tx * 100:.1f}, {ty * 100:.1f}, {math.degrees(tyaw):.1f}); {side * 100:+.1f} cm right of the line, "
+            f"heading {math.degrees(off):+.1f} deg off")
+        if abs(side) > ALIGN_MAX_M or abs(math.degrees(off)) > ALIGN_MAX_DEG:
+            say("too far off to correct here: no drive")
+            return None
+        turn, shift = abs(math.degrees(off)) > ALIGN_TURN_DEG, abs(side) > ALIGN_M
+        if not turn and not shift:
+            say("aligned")
+            return off
+        if not arm:
+            say(f"would {'turn ' + format(-math.degrees(off), '+.1f') + ' deg' if turn else 'strafe ' + ('left' if side > 0 else 'right') + format(abs(side) * 100, ' .1f') + ' cm'}")
+            return None
+        if turn:                             # one thing at a time, then measured again
+            to = (x, y, math.pi / 2)
+        else:
+            to = (x - side * math.sin(yaw), y + side * math.cos(yaw), yaw)
+        if wall_gap(to, arena, half) < ALIGN_GAP_M:
+            say(f"the correction would end {wall_gap(to, arena, half) * 100:.1f} cm from a wall: no drive")
+            return None
+        if turn:
+            say(f"  turned {math.degrees(car.turn(-off)):+.1f} deg (asked {-math.degrees(off):+.1f})")
+        else:
+            way = "left" if side > 0 else "right"
+            rig.point(90.0 if way == "left" else -90.0)
+            # Car.slide stops at an echo nearer than the move's end + SONIC_EXTRA_M (4 cm); on the line the body is 3.5 cm
+            # from the right wall, so to the right that is ALIGN_GAP_M here (the body's side taken that much further in)
+            less = SONIC_EXTRA_M - ALIGN_GAP_M if way == "right" else 0.0
+            done, dyaw, why = car.slide(way, abs(side), (half[0], half[1] - less))
+            say(f"  strafed {way} {done * 100:.1f} cm (asked {abs(side) * 100:.1f}); heading {math.degrees(dyaw):+.1f} deg"
+                + (f"; STOPPED: {why}" if why else ""))
+            rig.point(0.0)
+    say("not aligned after 4 looks: no drive")
+    return None
+
 
 
 def main() -> None:
@@ -45,6 +112,12 @@ def main() -> None:
     ap.add_argument("--over", action="store_true",
                     help="stop once the IMU has seen the car go up (pitch past +10), down (past -10) and level again "
                          "(within 3 deg for 0.3 s: all four wheels on the floor); --dist is then only the limit")
+    ap.add_argument("--meet", action="store_true",
+                    help="the explorer's own move (explore_map Car.slide, back_to_floor): drive --dist cm as if it were floor, "
+                         "stop at the slope, back down to the floor; prints the ramp cells it would mark")
+    ap.add_argument("--align", type=float, metavar="X_CM",
+                    help="first onto the line x = X_CM, heading +90 deg (walls by ultrasonic, heading by the gimbal's tags, "
+                         "tilt by the IMU); no drive if it does not get there. Without --arm: only measured")
     ap.add_argument("--wait-start-y", type=float, metavar="CM",
                     help="first wait (tags only, up to 10 min) until the car stands still at y below this (put there by "
                          "hand: 3 looks within 2 cm), then measure the gyro and go")
@@ -72,7 +145,8 @@ def main() -> None:
                     raise SystemExit("the car was not put at the start within 10 minutes")
                 rig.frames = {}
                 q = rig.csi(root, "wait")["joint"]
-                if q is None or q["y"] * 100 >= opts.wait_start_y:
+                if (q is None or q["y"] * 100 >= opts.wait_start_y or q["x"] < 1.15      # in front of layout A's ramp,
+                        or abs(math.degrees(q["yaw"]) - 90.0) > (15.0 if opts.align is not None else 8.0)):   # facing it
                     seen = []
                     continue
                 seen = (seen + [(q["x"], q["y"])])[-3:]
@@ -86,6 +160,8 @@ def main() -> None:
         tilt = imu_tilt(att["acc_g"]) if att else None
         say(f"before: {pose_text(before)}; IMU pitch {tilt[0]:+.1f} roll {tilt[1]:+.1f} deg" if tilt else f"before: {pose_text(before)}; no IMU")
         if not opts.arm:
+            if opts.align is not None:
+                align(rig, car, root, opts.align / 100.0, False, say)
             say("DRY-RUN: nothing drives. Add --arm to drive.")
             return
         from safe_surround_cruise import read_battery_voltage
@@ -99,10 +175,38 @@ def main() -> None:
         say(f"ARMED, battery {v:.2f} V: {'back' if opts.back else 'forward'} {opts.dist:.0f} cm "
             f"({d / speed:.1f} s). Starting in 3 s; Ctrl+C stops the car.")
         time.sleep(3.0)
+        aim = 0.0                            # rad the drive still has to turn left to head along the line
+        if opts.align is not None:
+            off = align(rig, car, root, opts.align / 100.0, True, say)
+            if off is None:
+                return
+            aim = -off
         rig.point(0.0)
+        if opts.meet:
+            import stop_map as sm
+            from explore_map import Mapper
+            sm.init()
+            mapper = Mapper(tuple(float(v) for v in rig.arena["arena_size_m"]))
+            done, dyaw, why = car.slide("forward", d, (sm.BODY[0] / 2.0, sm.BODY[1] / 2.0))
+            met = car.track
+            samples += [dict(t=round(t, 3), pitch=p, x=round(x, 4), z=round(z, 4)) for t, x, z, p in met.samples]
+            say(f"drove {done * 100:.1f} cm (timed); STOPPED: {why}; IMU way: {met.text()}")
+            if why and why.startswith("a slope"):
+                back, dyaw2 = car.back_to_floor(met.x)
+                say(f"backed {back * 100:.1f} cm; heading change {math.degrees(dyaw):+.1f} then {math.degrees(dyaw2):+.1f} deg")
+                if before:
+                    n = mapper.drove_tilted((before["x"], before["y"], before["yaw"]), before["yaw"] + dyaw / 2.0, met, sm.BODY[1])
+                    ys = mapper.grid.y[mapper.ramp_mask]
+                    say(f"{n} cells marked ramp" + (f", y {ys.min() * 100:.0f} .. {ys.max() * 100:.0f} cm" if n else ""))
+            att = stand(car, rig)
+            after = rig.csi(root, "end")["joint"]
+            tilt = imu_tilt(att["acc_g"]) if att else (float("nan"),) * 2
+            say(f"after: {pose_text(after)}; IMU pitch {tilt[0]:+.1f} roll {tilt[1]:+.1f} deg")
+            return
         zero = car.gyro.peek()
         t0 = time.monotonic()
-        why, last, phase, level_since = None, None, "floor", None
+        why, last = None, None
+        track = RampTrack(speed, sign)
         car.send(wheels)
         while True:
             t = time.monotonic() - t0
@@ -125,23 +229,17 @@ def main() -> None:
                 if abs(pitch) > opts.pitch_stop:
                     why = f"pitch {pitch:+.1f} deg"
                     break
-                if opts.over:
-                    if phase == "floor" and pitch > 10.0:
-                        phase = "up"
-                    elif phase == "up" and pitch < -10.0:
-                        phase = "down"
-                    elif phase == "down":
-                        level_since = (level_since or t) if abs(pitch) < 3.0 else None
-                        if level_since is not None and t - level_since >= 0.3:
-                            why = "over the ramp: level again on the floor"
-                            break
+                track.add(t, pitch)
+                if opts.over and track.over:
+                    why = "over the ramp: level again on the floor"
+                    break
             began, cm = rig.sonar.latest
             if not opts.back and cm is not None and began > t0 + 0.25 and cm < opts.sonic_stop:
                 why = f"ultrasonic {cm:.0f} cm"
                 break
             # the turn the gyro measures about the car's own up: on a 17 deg slope cos 17 = 0.96 of the turn about the
             # vertical, close enough to hold a heading by
-            hold = max(-HOLD_MAX, min(HOLD_MAX, -HOLD_MAX * math.degrees(turned) / HOLD_FULL_DEG))
+            hold = max(-HOLD_MAX, min(HOLD_MAX, -HOLD_MAX * math.degrees(turned - aim) / HOLD_FULL_DEG))
             car.send(wheels + hold * car.left)
             time.sleep(0.01)
         car.stop()
@@ -153,6 +251,7 @@ def main() -> None:
         if samples:
             p = np.array([q["pitch"] for q in samples])
             r = np.array([q["roll"] for q in samples])
+            say(f"IMU way: {track.text()}")
             say(f"during the drive: pitch {p.min():+.1f} .. {p.max():+.1f} deg, roll {r.min():+.1f} .. {r.max():+.1f} deg "
                 f"({len(samples)} IMU samples)")
         att = stand(car, rig)

@@ -52,6 +52,7 @@ sys.path.insert(0, str(SERVER / "tools"))
 import scene_map as smap  # noqa: E402
 import stop_map as sm  # noqa: E402
 from aruco_localizer import imu_tilt  # noqa: E402
+from ramp_track import LEVEL_DEG, LEVEL_S, RampTrack  # noqa: E402
 from scene_eval import SCENE, place_pose  # noqa: E402
 
 CLEAR_M = 0.04            # the body no nearer than this to anything on the map (pose 1-3 cm, feet ~2 cm; 3 cm scraped a block
@@ -73,6 +74,9 @@ HEADING_OK_DEG = 3.0
 SONIC_EXTRA_M = 0.04      # driving: an echo nearer than where the move ends + this is something on the way
 SONIC_SETTLE_S = 0.25     # readings begun this long after the drive started (the gimbal faces ahead by then)
 MIN_BATTERY_V = 6.8
+SLOPE_STOP_S = 0.1        # a drive the plan put on the floor that tilts past ramp_track.SLOPE_DEG this long met a slope:
+                          # it stops, backs down to the floor and marks the way (tools/ramp_track.py)
+ROLL_STOP_DEG = 6.0       # any move whose roll goes this far from where it started stops (a wheel over an edge)
 POSE_FROM_DR_MOVES = 1    # without tags, the dead-reckoned pose is used for at most this many moves in a row
 REPEAT_M, REPEAT_DEG = 0.12, 60.0
 NEED_BINS = (0.15, 0.30, smap.SURE)   # gain: undecided cells grouped by how much evidence they still need
@@ -100,6 +104,22 @@ class Mapper:
         self.inside = (self.grid.x > 0) & (self.grid.x < arena_m[0]) & (self.grid.y > 0) & (self.grid.y < arena_m[1])
         self.evidence = None
         self.seen = None
+        self.ramp = np.zeros((self.grid.ny, self.grid.nx), np.float32)   # m above the floor where the car drove tilted
+        self.ramp_mask = np.zeros((self.grid.ny, self.grid.nx), bool)
+
+    def drove_tilted(self, start, yaw: float, track: RampTrack, width: float) -> int:
+        """Where the wheels stood above the floor on a straight drive from `start` (pose) heading `yaw` (the IMU's
+        RampTrack.wheel_way, `width` m across): a ramp it can drive, kept with the IMU's height. Until the planner drives
+        ramps on purpose (from their end, square to them) they are kept out of its way like an obstacle. Returns cells."""
+        before = int(self.ramp_mask.sum())
+        dx, dy = self.grid.x - start[0], self.grid.y - start[1]
+        along = dx * math.cos(yaw) + dy * math.sin(yaw)
+        across = np.abs(-dx * math.sin(yaw) + dy * math.cos(yaw)) <= width / 2.0
+        for at, h in track.wheel_way():
+            cells = across & (np.abs(along - at) <= sm.CELL)
+            self.ramp[cells] = np.maximum(self.ramp[cells], h)
+            self.ramp_mask |= cells
+        return int(self.ramp_mask.sum()) - before
 
     def body_cells(self, pose, grow: float = 0.0) -> np.ndarray:
         return sm.body_distance(self.grid, pose) <= grow
@@ -128,8 +148,8 @@ class Mapper:
         for s in used:
             s["shadow"] = smap.behind(self.grid, ev >= smap.SURE, s["pose"])
         ev = smap.fuse(self.grid, used)
-        self.evidence = ev - self.known
-        self.seen = self.known > 0
+        self.evidence = np.where(self.ramp_mask, np.maximum(ev, 2.0 * smap.SURE), ev - self.known)
+        self.seen = (self.known > 0) | self.ramp_mask
         for s in used:
             self.seen |= ((smap.unpack(s, "free") & ~s["shadow"]) | smap.unpack(s, "occ"))
 
@@ -430,6 +450,7 @@ def draw(mapper: Mapper, plan: dict | None, trail: list, title: str) -> np.ndarr
     img = np.full((grid.ny, grid.nx, 3), 205, np.uint8)
     img[free] = 254
     img[occ & mapper.inside] = 0
+    img[mapper.ramp_mask] = (200, 90, 20)
     img[~mapper.inside] = (120, 120, 120)
     img = cv2.resize(img[::-1], None, fx=k, fy=k, interpolation=cv2.INTER_NEAREST)
     P = lambda x, y: (int(round((x + sm.MARGIN) / sm.CELL * k)), int(round((grid.ny - (y + sm.MARGIN) / sm.CELL) * k)))
@@ -453,7 +474,7 @@ def draw(mapper: Mapper, plan: dict | None, trail: list, title: str) -> np.ndarr
             cv2.arrowedLine(img, P(gx, gy), P(gx + 0.1 * math.cos(plan["view_yaw"]), gy + 0.1 * math.sin(plan["view_yaw"])), (0, 120, 0), 2, tipLength=0.3)
     head = np.full((44, img.shape[1], 3), 255, np.uint8)
     cv2.putText(head, title, (8, 18), 0, 0.45, (0, 0, 0), 1)
-    cv2.putText(head, "white free, black occupied, grey unknown; blue stops; red arrow next move; green cross where it goes to look",
+    cv2.putText(head, "white free, black occupied, grey unknown, dark blue ramp (driven, IMU); blue stops; red arrow next move; green cross where it goes to look",
                 (8, 36), 0, 0.33, (0, 0, 0), 1)
     return np.vstack([head, img])
 
@@ -546,6 +567,7 @@ class Car:
         self.rate = math.radians(0.5 * (float(self.motion["turn_left_dps"]) + float(self.motion["turn_right_dps"])))
         self.coast = math.radians(2.0)
         self.scale = 1.0          # driving speed / car_nav.json's, learned from the tags after every drive
+        self.track: RampTrack | None = None
         imu = Gy95t(rig.car["imu"].get("port")).start()
         self.imu = imu
         self.gyro = YawGyro(imu, scale=float(rig.car["imu"].get("gyro_z_scale", 1.0)))
@@ -603,7 +625,9 @@ class Car:
     def slide(self, way: str, d: float, half) -> tuple[float, float, str | None]:
         """Move d m straight without turning: forward, back (driving) or left, right (mecanum strafe); the heading held
         by the gyro. The ultrasonic, turned the way it goes by the caller (not for back), stops it when an echo comes
-        nearer than where the move ends. Returns (m moved, heading change rad, why it stopped early)."""
+        nearer than where the move ends; the IMU when the car tilts onto a slope (driving: SLOPE_STOP_S) or its roll
+        goes ROLL_STOP_DEG off (any move). The drive's IMU way is kept in self.track (ramp_track.RampTrack).
+        Returns (m moved, heading change rad, why it stopped early)."""
         from route_common import HOLD_FULL_DEG, HOLD_MAX, SONIC_ARM_M, SONIC_PIVOT_M
         side = int(self.motion.get("strafe_pwm", 1200))
         wheels, speed = {"forward": (self.fwd, self.vf * self.scale), "back": (-self.fwd, self.vf * self.scale),
@@ -613,6 +637,11 @@ class Car:
                 "right": half[1] - SONIC_ARM_M}.get(way)          # from the ultrasonic's face to the body's side it looks out of
         rig = self.rig
         zero = self.gyro.peek()
+        self.track = RampTrack(speed, -1.0 if way == "back" else 1.0)
+        first = self.imu.latest()
+        roll0, last = (float(first.rpy_deg[0]), first.t) if first is not None else (None, None)
+        # a slope met: only from the floor (standing on a ramp already, the drive is the way off it)
+        from_floor = first is None or abs(float(first.rpy_deg[1])) <= LEVEL_DEG
         t0 = time.monotonic()
         why, turned = None, 0.0
         self.send(wheels)
@@ -626,6 +655,18 @@ class Car:
                 why = "IMU silent"
                 break
             turned = g - zero
+            sample = self.imu.latest()
+            if sample is not None and sample.t != last:
+                last = sample.t
+                roll = float(sample.rpy_deg[0])
+                if way in ("forward", "back"):
+                    self.track.add(t, float(sample.rpy_deg[1]))
+                    if from_floor and self.track.tilted(SLOPE_STOP_S):
+                        why = f"a slope: pitch {sample.rpy_deg[1]:+.1f} deg"
+                        break
+                if roll0 is not None and abs(roll - roll0) > ROLL_STOP_DEG:
+                    why = f"roll {roll - roll0:+.1f} deg off the start's (a wheel over an edge?)"
+                    break
             began, cm = rig.sonar.latest
             if face is not None and cm is not None and began > t0 + SONIC_SETTLE_S:
                 gap = cm / 100.0 - face
@@ -642,6 +683,38 @@ class Car:
         if g is not None:
             turned = g - zero
         return min(speed * t, d), turned, why
+
+    def back_to_floor(self, limit: float) -> tuple[float, float]:
+        """Straight back (the heading held) until the IMU has the car level again (ramp_track LEVEL_DEG for LEVEL_S) or
+        `limit` m (the way just driven: nothing is known behind where it began); after a slope met head on. Returns
+        (m backed, heading change rad)."""
+        from route_common import HOLD_FULL_DEG, HOLD_MAX
+        speed = self.vf * self.scale
+        track = RampTrack(speed, -1.0)
+        zero = self.gyro.peek()
+        t0, last, level_since, turned = time.monotonic(), None, None, 0.0
+        self.send(-self.fwd)
+        while track.x < limit and time.monotonic() - t0 < limit / speed + 0.2:
+            t = time.monotonic() - t0
+            g, sample = self.gyro.peek(), self.imu.latest()
+            if g is None or sample is None:
+                break
+            turned = g - zero
+            if sample.t != last:
+                last = sample.t
+                track.add(t, float(sample.rpy_deg[1]))
+                level_since = (level_since or t) if abs(sample.rpy_deg[1]) < LEVEL_DEG else None
+                if level_since is not None and t - level_since >= LEVEL_S:
+                    break
+            hold = max(-HOLD_MAX, min(HOLD_MAX, -HOLD_MAX * math.degrees(turned) / HOLD_FULL_DEG))
+            self.send(-self.fwd + hold * self.left)
+            time.sleep(0.02)
+        self.stop()
+        time.sleep(0.2)
+        g = self.gyro.peek()
+        if g is not None:
+            turned = g - zero
+        return track.x, turned
 
     def learn(self, asked: float, measured: float) -> str:
         """A drive believed `asked` m long that the tags measured as `measured` m along its heading."""
@@ -847,11 +920,20 @@ def explore(opts) -> None:
                 rig.point(0.0)
                 done, dyaw, why = car.slide("forward", plan["d"], planner.half)
                 yaw = wrap(pose[2] + dyaw / 2.0)
+                met = car.track if why and why.startswith("a slope") else None
+                timed = not car.track.sloped          # on a slope the speed is not the floor's: nothing to learn from
+                say(f"  drove {done * 100:.0f} of {plan['d'] * 100:.0f} cm" + (f"; STOPPED: {why}" if why else ""))
+                if met is not None:
+                    done = met.x                      # up the slope it was slower than timed
+                    back, dyaw2 = car.back_to_floor(done)
+                    cells = mapper.drove_tilted(pose, yaw, met, sm.BODY[1])
+                    say(f"  the IMU on the slope: {met.text()}; backed {back * 100:.0f} cm to the floor; "
+                        f"{cells} cells marked ramp (kept out of the plans for now)")
+                    done, dyaw = done - back, dyaw + dyaw2
                 new = (pose[0] + done * math.cos(yaw), pose[1] + done * math.sin(yaw), wrap(pose[2] + dyaw))
                 mapper.drove(pose, new)
                 trail.append(new)
                 pose, dr_moves = new, dr_moves + 1
-                say(f"  drove {done * 100:.0f} of {plan['d'] * 100:.0f} cm" + (f"; STOPPED: {why}" if why else ""))
                 # where it really is, from the tags, before anything else (the drive is timed: it may have run long)
                 start_of_drive = trail[-2]
                 arrive = root / f"{place}_arrive"
@@ -861,7 +943,8 @@ def explore(opts) -> None:
                 if q is not None:
                     real = (q["x"], q["y"], q["yaw"])
                     along = (real[0] - start_of_drive[0]) * math.cos(yaw) + (real[1] - start_of_drive[1]) * math.sin(yaw)
-                    say(f"  tags: {math.hypot(real[0] - pose[0], real[1] - pose[1]) * 100:.1f} cm from the dead reckoning; {car.learn(done, along)}")
+                    say(f"  tags: {math.hypot(real[0] - pose[0], real[1] - pose[1]) * 100:.1f} cm from the dead reckoning; "
+                        + (car.learn(done, along) if timed else "(a slope on the way: the speed not learned)"))
                     mapper.drove(start_of_drive, real)
                     pose, dr_moves = real, 0
                     trail[-1] = real
