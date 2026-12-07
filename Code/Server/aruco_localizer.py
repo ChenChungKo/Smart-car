@@ -52,6 +52,9 @@ def rot_z(deg: float) -> np.ndarray:
 # tag at the rear camera's rim wanted 13 (2026-12-07). A degree off it costs as much as TILT_PRIOR_PX of a tag corner.
 TILT_SD_DEG = 1.0
 TILT_PRIOR_PX = 2.0
+# With the tilt also how high the car stands is fitted (on the ramp's platform, 7.5 cm, the close tags' shapes refused
+# the floor's height: 20 px; fitted 7.0 cm, 3 px), kept loosely near the floor.
+HEIGHT_SD_M = 0.10
 
 
 def imu_tilt(acc_g) -> tuple[float, float]:
@@ -181,6 +184,7 @@ class ArucoLocalizer:
         self.max_single_tag_m = 0.8
         self.last_rms_px: float | None = None
         self.last_tilt: tuple[float, float] | None = None
+        self.last_height_m: float | None = None
         self.last_reject = ""
 
     def kd(self, camera: str, width: int, height: int):
@@ -334,16 +338,16 @@ class ArucoLocalizer:
     def _residuals(self, params, fixes: list[TagFix], cameras: list[str] | None = None, tilt=None):
         """Angular corner error in pixels for a car at (x, y, yaw) flat on the floor, or, with `tilt` (the IMU's nose
         up, right side up degrees; on the ramp the flat fit is 30 px off and refused), standing params[3:5] degrees,
-        kept near `tilt` (TILT_SD_DEG; two more residuals at the end). How high the car stands is left out with the
-        tags' mean height in the image (below).
+        kept near `tilt` (TILT_SD_DEG), params[5] m above the floor (HEIGHT_SD_M; three more residuals at the end).
+        The tags' mean height in the image is left out (below): how high stands in their shapes.
 
         With cameras given, params also carry one pitch per camera.
         """
         x, y, yaw = params[:3]
-        turn = rot_z(math.degrees(yaw))
+        turn, z = rot_z(math.degrees(yaw)), 0.0
         if tilt is not None:
-            turn = turn @ level(params[3:5])
-        car_T_world = np.linalg.inv(make_T(turn, [x, y, 0.0]))
+            turn, z = turn @ level(params[3:5]), params[5]
+        car_T_world = np.linalg.inv(make_T(turn, [x, y, z]))
         cam_T_car = dict(self.cam_T_car)
         if cameras:
             for name, pitch in zip(cameras, params[3:]):
@@ -362,12 +366,13 @@ class ArucoLocalizer:
             out.append(err.ravel())
         if tilt is not None:
             out.append((np.asarray(params[3:5]) - np.asarray(tilt)) / TILT_SD_DEG * TILT_PRIOR_PX)
+            out.append(np.array([params[5] / HEIGHT_SD_M * TILT_PRIOR_PX]))
         return np.concatenate(out)
 
     def _refine(self, fixes: list[TagFix], start, cameras=None, pitches=(), tilt=None):
         from scipy.optimize import least_squares
 
-        x0 = np.array([*start, *(tilt if tilt is not None else pitches)], dtype=np.float64)
+        x0 = np.array([*start, *((*tilt, 0.0) if tilt is not None else pitches)], dtype=np.float64)
         return least_squares(
             self._residuals, x0, args=(fixes, cameras, tilt), loss="soft_l1", f_scale=2.0
         )
@@ -386,6 +391,7 @@ class ArucoLocalizer:
         (the IMU's (nose up, right side up) degrees, imu_tilt) standing near it (the fitted tilt: last_tilt)."""
         self.last_rms_px = None
         self.last_tilt = None
+        self.last_height_m = None
         self.last_reject = "no tags"
         if not fixes:
             return None
@@ -407,6 +413,7 @@ class ArucoLocalizer:
         x, y, yaw = (float(v) for v in best.x[:3])
         if tilt is not None:
             self.last_tilt = (float(best.x[3]), float(best.x[4]))
+            self.last_height_m = float(best.x[5])
         total = float(np.sqrt(np.mean(rms ** 2)))
         self.last_rms_px = total
         # A large residual on a flat-floor fit usually means pitch_deg in car_nav.json is off.

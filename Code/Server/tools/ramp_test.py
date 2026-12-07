@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Drive straight up (or back down) the ramp once, the heading held by the gyro, the IMU's pitch and roll logged.
+
+    python3 tools/ramp_test.py                      # dry run: the poses and the IMU only, nothing drives
+    python3 tools/ramp_test.py --arm --dist 30      # 30 cm forward (up the ramp's first wedge)
+    python3 tools/ramp_test.py --arm --dist 30 --back   # 30 cm backward (down again)
+
+Put the car square to the ramp's end, on its centre line, the nose a few cm before the wedge. The ramp is 25 cm wide and
+the car 17: 4 cm each side, so a heading off by 3 deg over 75 cm puts a wheel over its 7.5 cm high side. The drive
+stops when the IMU's roll goes past --roll-stop (a wheel going over the side), its pitch past --pitch-stop, the
+ultrasonic sees something within --sonic-stop of the nose (forward only), or the time for --dist at the flat floor's
+speed is up (uphill it covers less: the tags measure what it did).
+
+Writes route_follow_debug/ramp_test-<time>/: front/rear pictures before and after, imu.json (every IMU sample of the
+drive: time, pitch, roll, the gyro's heading change) and console.log.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+SERVER = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(SERVER), str(SERVER / "tools")]
+from aruco_localizer import imu_tilt  # noqa: E402
+from explore_map import MIN_BATTERY_V, Car, stand  # noqa: E402
+from route_common import HOLD_FULL_DEG, HOLD_MAX  # noqa: E402
+
+OUT = SERVER / "route_follow_debug"
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--arm", action="store_true", help="really drive (without it: poses and IMU only)")
+    ap.add_argument("--dist", type=float, default=30.0, help="cm to drive (timed at the flat floor's speed)")
+    ap.add_argument("--back", action="store_true", help="drive backward")
+    ap.add_argument("--roll-stop", type=float, default=8.0, help="deg of roll (either side) that stops the drive")
+    ap.add_argument("--pitch-stop", type=float, default=25.0, help="deg of pitch (either way) that stops the drive")
+    ap.add_argument("--sonic-stop", type=float, default=12.0, help="cm from the ultrasonic's face that stops a forward drive")
+    ap.add_argument("--over", action="store_true",
+                    help="stop once the IMU has seen the car go up (pitch past +10), down (past -10) and level again "
+                         "(within 3 deg for 0.3 s: all four wheels on the floor); --dist is then only the limit")
+    ap.add_argument("--wait-start-y", type=float, metavar="CM",
+                    help="first wait (tags only, up to 10 min) until the car stands still at y below this (put there by "
+                         "hand: 3 looks within 2 cm), then measure the gyro and go")
+    opts = ap.parse_args()
+
+    from scene_capture import Rig, pose_text
+    root = OUT / ("ramp_test-" + time.strftime("%Y%m%d-%H%M%S"))
+    root.mkdir(parents=True)
+    log = open(root / "console.log", "w", encoding="utf-8", buffering=1)
+
+    def say(text: str) -> None:
+        print(text, flush=True)
+        log.write(text + "\n")
+
+    say("command: " + " ".join(sys.argv))
+    rig = Rig(15.0)
+    car = None
+    samples = []
+    try:
+        if opts.wait_start_y is not None:
+            say(f"waiting for the car to stand still at y < {opts.wait_start_y:.0f} cm ...")
+            seen, end = [], time.monotonic() + 600.0
+            while True:
+                if time.monotonic() > end:
+                    raise SystemExit("the car was not put at the start within 10 minutes")
+                rig.frames = {}
+                q = rig.csi(root, "wait")["joint"]
+                if q is None or q["y"] * 100 >= opts.wait_start_y:
+                    seen = []
+                    continue
+                seen = (seen + [(q["x"], q["y"])])[-3:]
+                if len(seen) == 3 and max(math.hypot(a[0] - seen[-1][0], a[1] - seen[-1][1]) for a in seen) < 0.02:
+                    say(f"at the start: {pose_text(q)}")
+                    break
+        car = Car(rig, opts.arm)
+        att = stand(car, rig)
+        rig.frames = {}
+        before = rig.csi(root, "start")["joint"]
+        tilt = imu_tilt(att["acc_g"]) if att else None
+        say(f"before: {pose_text(before)}; IMU pitch {tilt[0]:+.1f} roll {tilt[1]:+.1f} deg" if tilt else f"before: {pose_text(before)}; no IMU")
+        if not opts.arm:
+            say("DRY-RUN: nothing drives. Add --arm to drive.")
+            return
+        from safe_surround_cruise import read_battery_voltage
+        v = read_battery_voltage()
+        if v is None or v < MIN_BATTERY_V:
+            raise SystemExit(f"battery {v} V: put the battery in")
+        sign = -1.0 if opts.back else 1.0
+        d = opts.dist / 100.0
+        wheels = sign * car.fwd
+        speed = car.vf
+        say(f"ARMED, battery {v:.2f} V: {'back' if opts.back else 'forward'} {opts.dist:.0f} cm "
+            f"({d / speed:.1f} s). Starting in 3 s; Ctrl+C stops the car.")
+        time.sleep(3.0)
+        rig.point(0.0)
+        zero = car.gyro.peek()
+        t0 = time.monotonic()
+        why, last, phase, level_since = None, None, "floor", None
+        car.send(wheels)
+        while True:
+            t = time.monotonic() - t0
+            if speed * t >= d:
+                break
+            g = car.gyro.peek()
+            s = car.imu.latest()
+            if g is None or s is None:
+                why = "IMU silent"
+                break
+            turned = g - zero
+            if s.t != last:
+                last = s.t
+                roll, pitch = float(s.rpy_deg[0]), float(s.rpy_deg[1])
+                samples.append(dict(t=round(t, 3), pitch=pitch, roll=roll, acc_g=[round(float(a), 4) for a in s.acc_g],
+                                    turned_deg=round(math.degrees(turned), 2)))
+                if abs(roll) > opts.roll_stop:
+                    why = f"roll {roll:+.1f} deg (a wheel over the side?)"
+                    break
+                if abs(pitch) > opts.pitch_stop:
+                    why = f"pitch {pitch:+.1f} deg"
+                    break
+                if opts.over:
+                    if phase == "floor" and pitch > 10.0:
+                        phase = "up"
+                    elif phase == "up" and pitch < -10.0:
+                        phase = "down"
+                    elif phase == "down":
+                        level_since = (level_since or t) if abs(pitch) < 3.0 else None
+                        if level_since is not None and t - level_since >= 0.3:
+                            why = "over the ramp: level again on the floor"
+                            break
+            began, cm = rig.sonar.latest
+            if not opts.back and cm is not None and began > t0 + 0.25 and cm < opts.sonic_stop:
+                why = f"ultrasonic {cm:.0f} cm"
+                break
+            # the turn the gyro measures about the car's own up: on a 17 deg slope cos 17 = 0.96 of the turn about the
+            # vertical, close enough to hold a heading by
+            hold = max(-HOLD_MAX, min(HOLD_MAX, -HOLD_MAX * math.degrees(turned) / HOLD_FULL_DEG))
+            car.send(wheels + hold * car.left)
+            time.sleep(0.01)
+        car.stop()
+        ran = time.monotonic() - t0
+        time.sleep(0.5)
+        g = car.gyro.peek()
+        turned = math.degrees(g - zero) if g is not None else float("nan")
+        say(f"drove {ran:.1f} s" + (f"; STOPPED: {why}" if why else "") + f"; the gyro's heading change {turned:+.1f} deg")
+        if samples:
+            p = np.array([q["pitch"] for q in samples])
+            r = np.array([q["roll"] for q in samples])
+            say(f"during the drive: pitch {p.min():+.1f} .. {p.max():+.1f} deg, roll {r.min():+.1f} .. {r.max():+.1f} deg "
+                f"({len(samples)} IMU samples)")
+        att = stand(car, rig)
+        after = rig.csi(root, "end")["joint"]
+        tilt = imu_tilt(att["acc_g"]) if att else None
+        say(f"after: {pose_text(after)}; IMU pitch {tilt[0]:+.1f} roll {tilt[1]:+.1f} deg" if tilt else f"after: {pose_text(after)}")
+        if before and after:
+            dx, dy = after["x"] - before["x"], after["y"] - before["y"]
+            yaw = before["yaw"]
+            along = dx * math.cos(yaw) + dy * math.sin(yaw)
+            side = -dx * math.sin(yaw) + dy * math.cos(yaw)
+            dyaw = math.degrees((after["yaw"] - yaw + math.pi) % (2 * math.pi) - math.pi)
+            say(f"tags: moved {along * 100:+.1f} cm along the start heading (asked {sign * opts.dist:+.0f}), "
+                f"{side * 100:+.1f} cm to the left of it; heading {dyaw:+.1f} deg")
+    except KeyboardInterrupt:
+        say("Ctrl+C: stopped")
+    finally:
+        if car is not None:
+            car.stop()
+        (root / "imu.json").write_text(json.dumps(samples) + "\n", encoding="utf-8")
+        if car is not None:
+            car.close()
+        rig.close()
+        say(f"saved in {root}")
+
+
+if __name__ == "__main__":
+    main()
