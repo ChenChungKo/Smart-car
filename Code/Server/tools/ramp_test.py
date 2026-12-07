@@ -124,6 +124,59 @@ def align(rig, car, root: Path, line_x: float, arm: bool, say) -> float | None:
     return None
 
 
+def drive(rig, car, d: float, aim: float, samples: list, back: bool = False, over: bool = False, roll_stop: float = 8.0,
+          pitch_stop: float = 25.0, sonic_stop: float = 12.0):
+    """Straight on for d m (timed at the flat floor's speed), steering `aim` rad to the left; the stops as in the module's
+    text. Every IMU sample goes into `samples`. Returns (s driven, why it stopped early, deg turned by the gyro, RampTrack)."""
+    sign = -1.0 if back else 1.0
+    wheels, speed = sign * car.fwd, car.vf
+    zero = car.gyro.peek()
+    t0 = time.monotonic()
+    why, last = None, None
+    track = RampTrack(speed, sign)
+    car.send(wheels)
+    while True:
+        t = time.monotonic() - t0
+        if speed * t >= d:
+            break
+        g = car.gyro.peek()
+        s = car.imu.latest()
+        if g is None or s is None:
+            why = "IMU silent"
+            break
+        turned = g - zero
+        if s.t != last:
+            last = s.t
+            roll, pitch = float(s.rpy_deg[0]), float(s.rpy_deg[1])
+            samples.append(dict(t=round(t, 3), pitch=pitch, roll=roll, acc_g=[round(float(a), 4) for a in s.acc_g],
+                                turned_deg=round(math.degrees(turned), 2)))
+            if abs(roll) > roll_stop:
+                why = f"roll {roll:+.1f} deg (a wheel over the side?)"
+                break
+            if abs(pitch) > pitch_stop:
+                why = f"pitch {pitch:+.1f} deg"
+                break
+            track.add(t, pitch)
+            if over and track.over:
+                why = "over the ramp: level again on the floor"
+                break
+        began, cm = rig.sonar.latest
+        if not back and cm is not None and began > t0 + 0.25 and cm < sonic_stop:
+            why = f"ultrasonic {cm:.0f} cm"
+            break
+        # the turn the gyro measures about the car's own up: on a 17 deg slope cos 17 = 0.96 of the turn about the
+        # vertical, close enough to hold a heading by
+        hold = max(-HOLD_MAX, min(HOLD_MAX, -HOLD_MAX * math.degrees(turned - aim) / HOLD_FULL_DEG))
+        car.send(wheels + hold * car.left)
+        time.sleep(0.01)
+    car.stop()
+    ran = time.monotonic() - t0
+    time.sleep(0.5)
+    g = car.gyro.peek()
+    turned = math.degrees(g - zero) if g is not None else float("nan")
+    return ran, why, turned, track
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--arm", action="store_true", help="really drive (without it: poses and IMU only)")
@@ -193,7 +246,6 @@ def main() -> None:
             raise SystemExit(f"battery {v} V: put the battery in")
         sign = -1.0 if opts.back else 1.0
         d = opts.dist / 100.0
-        wheels = sign * car.fwd
         speed = car.vf
         say(f"ARMED, battery {v:.2f} V: {'back' if opts.back else 'forward'} {opts.dist:.0f} cm "
             f"({d / speed:.1f} s). Starting in 3 s; Ctrl+C stops the car.")
@@ -226,50 +278,7 @@ def main() -> None:
             tilt = imu_tilt(att["acc_g"]) if att else (float("nan"),) * 2
             say(f"after: {pose_text(after)}; IMU pitch {tilt[0]:+.1f} roll {tilt[1]:+.1f} deg")
             return
-        zero = car.gyro.peek()
-        t0 = time.monotonic()
-        why, last = None, None
-        track = RampTrack(speed, sign)
-        car.send(wheels)
-        while True:
-            t = time.monotonic() - t0
-            if speed * t >= d:
-                break
-            g = car.gyro.peek()
-            s = car.imu.latest()
-            if g is None or s is None:
-                why = "IMU silent"
-                break
-            turned = g - zero
-            if s.t != last:
-                last = s.t
-                roll, pitch = float(s.rpy_deg[0]), float(s.rpy_deg[1])
-                samples.append(dict(t=round(t, 3), pitch=pitch, roll=roll, acc_g=[round(float(a), 4) for a in s.acc_g],
-                                    turned_deg=round(math.degrees(turned), 2)))
-                if abs(roll) > opts.roll_stop:
-                    why = f"roll {roll:+.1f} deg (a wheel over the side?)"
-                    break
-                if abs(pitch) > opts.pitch_stop:
-                    why = f"pitch {pitch:+.1f} deg"
-                    break
-                track.add(t, pitch)
-                if opts.over and track.over:
-                    why = "over the ramp: level again on the floor"
-                    break
-            began, cm = rig.sonar.latest
-            if not opts.back and cm is not None and began > t0 + 0.25 and cm < opts.sonic_stop:
-                why = f"ultrasonic {cm:.0f} cm"
-                break
-            # the turn the gyro measures about the car's own up: on a 17 deg slope cos 17 = 0.96 of the turn about the
-            # vertical, close enough to hold a heading by
-            hold = max(-HOLD_MAX, min(HOLD_MAX, -HOLD_MAX * math.degrees(turned - aim) / HOLD_FULL_DEG))
-            car.send(wheels + hold * car.left)
-            time.sleep(0.01)
-        car.stop()
-        ran = time.monotonic() - t0
-        time.sleep(0.5)
-        g = car.gyro.peek()
-        turned = math.degrees(g - zero) if g is not None else float("nan")
+        ran, why, turned, track = drive(rig, car, d, aim, samples, opts.back, opts.over, opts.roll_stop, opts.pitch_stop, opts.sonic_stop)
         say(f"drove {ran:.1f} s" + (f"; STOPPED: {why}" if why else "") + f"; the gyro's heading change {turned:+.1f} deg")
         if samples:
             p = np.array([q["pitch"] for q in samples])
