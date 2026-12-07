@@ -130,6 +130,25 @@ def foot_ahead(cam, img) -> dict | None:
                 rms_m=float(np.sqrt(np.mean(res[keep] ** 2))))
 
 
+def edge_behind(cam, img, pose, x_from: float, x_to: float, edge_y: float) -> float | None:
+    """The car centre's y (m) from a straight edge it faces that the map knows (it lies along x from x_from to x_to at y =
+    edge_y: a ramp's foot), by that edge's foot points in a front picture; `pose`'s x and heading are used, its y is not.
+    None: too few points on it, or they do not lie along it."""
+    cols, rows = cam.feet(img)
+    use = np.flatnonzero((np.abs(cam.angles) <= cam.view_deg) & (rows >= 0) & (rows < fc.HEIGHT) & (cam.end >= 0))
+    if not len(use):
+        return None
+    p = cam.project(np.column_stack([cols[use], rows[use]]).astype(float), 0.0)
+    c, s = math.cos(pose[2]), math.sin(pose[2])
+    wx, dy = pose[0] + c * p[:, 0] - s * p[:, 1], s * p[:, 0] + c * p[:, 1]
+    on = (wx >= x_from) & (wx <= x_to) & (np.hypot(p[:, 0], p[:, 1]) < MAX_FOOT_M)
+    if on.sum() < MIN_COLUMNS:
+        return None
+    at = float(np.median(dy[on]))
+    near = np.abs(dy[on] - at) < 0.01
+    return edge_y - float(np.mean(dy[on][near])) if near.mean() >= 0.6 else None
+
+
 def judge(foot: dict | None, level_cm: float | None, down_cm: float | None) -> tuple[str, str]:
     """("nothing" | "obstacle" | "slope?" | "unsure", why) from the foot line and the ultrasonic square on it. "slope?" is
     for climb to prove."""

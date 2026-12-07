@@ -7,18 +7,14 @@
 
 The ramp's line (x = --line cm, up it is heading +90 deg) is given by hand as for ramp_test.py --align. Everything else is on
 the map the car made (explore_map.py), read from map.pgm in --map.
-Both ends of the ramp are too narrow to turn in (28-36 cm between its foot and the wall): the car leaves and reaches them
-sideways, its heading kept (way_off), to and from the nearest place where the explorer's planner lets it turn. Between those
-two places it goes as the explorer goes home: turn, drive a straight piece of at most 45 cm, the pose from the tags again.
-Behind the ramp no tag is in the front and rear cameras' view: there the echoes off the top and the right wall give the
-place, the gyro the heading.
+The way back to the ramp's front is not remembered: body_plan.py finds it for the car's outline from where the car is, the
+first leg is driven, the car measures where it is, and the way is found again.
 It stops for good (three beeps) whenever something is not as expected: an echo on the way, a pose far from where the move
 should have ended, the IMU, no way on the map. Writes route_follow_debug/ramp_lap-<time>/.
 """
 from __future__ import annotations
 
 import argparse
-import heapq
 import json
 import math
 import sys
@@ -32,24 +28,32 @@ SERVER = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(SERVER), str(SERVER / "tools")]
 import scene_map as smap  # noqa: E402
 import stop_map as sm  # noqa: E402
-from explore_map import MIN_BATTERY_V, Car, Mapper, Planner, draw, plan_text, stand, stop_from, wrap  # noqa: E402
+from body_plan import CLEAR_M, PIECE_M, WAY, BodyPlanner, legs_text  # noqa: E402
+from explore_map import HEADING_OK_DEG, MIN_BATTERY_V, OVERSHOOT, Car, Mapper, draw, stand, stop_from, wrap  # noqa: E402
+from route_common import SONIC_ARM_M, SONIC_PIVOT_M  # noqa: E402
 from scene_eval import SCENE, place_pose  # noqa: E402
 
 OUT = SERVER / "route_follow_debug"
 UP = math.pi / 2
 ENTRY_Y = 0.20           # the centre in front of the ramp: the nose 2-3 cm before its foot, 6 cm behind the car to the wall
-EXIT_Y = 1.21            # ... behind it: the rear wheels 3 cm off it, 5 cm before the nose
+EXIT_Y = 1.19            # ... about where the drive over it ends
 ENTRY_SHORT_M = 0.02     # sideways to this much short of the line: align does the rest (3.5 cm from the right wall)
-SLIDE_CLEAR_M = 0.02     # sideways at the ramp's ends: at least this between the body and what the map has (there is no more)
 JUMP_M, JUMP_DEG = 0.10, 12.0    # a pose further than this from where the move should have ended is not believed: stop
 NEAR_M = 0.008           # a slide this short is left out
-EXACT_M = 0.015          # a leg ends this near its corner
+MIN_TAGS = 3             # fewer in the front and rear cameras' view: 3-7 cm and 4 deg off in front of the ramp
+ECHO_MAX_M = 0.60        # walls farther than this are not measured by their echo (under 50 cm sd 1 cm, at 1 m 2.4 cm)
+PAN_OVER_DEG = 10.0      # the gimbal reaches 90 deg: a wall this much past it is still met squarely enough
+THERE_M, THERE_DEG = 0.035, 6.0      # at the goal: align takes it from there
+LONG_CLEAR_M = 0.015     # ... and were the drive to run long, the body still this far from everything
+MAX_LEGS = 25
+MAX_UNSURE = 3           # moves with one axis dead reckoned (short ones, beside a wall) before the gimbal's tags are asked
+FACE_DEG = 15.0
+TURN_ROOM_M, TURN_PART_DEG = 0.065, 75.0      # with less room than this around a turn, at most this much of it at once
+MAX_STOPS = 2            # a lap
+TURN_LOOK_DEG = 30.0     # after a turn of more the car looks where it is: its centre wandered 3 cm in turns of 130 deg
 ECHO_JUMP_M = 0.06       # an echo that puts it further than this from the dead reckoning came off something else: stop
 WALL_BAND_M = 0.065
 RAMP_HALF_M, FOOT_OVER_M = 0.125, 0.07
-MAX_OFF_M = 0.70          # way_off looks this far from the ramp's end
-CORNER_M = 0.10           # ... and takes this much longer a way rather than another change of direction
-SLIDE_PIECE_M = 0.20     # sideways in pieces of at most this, the pose looked at between them
 
 
 class Trouble(Exception):
@@ -72,6 +76,15 @@ def build(runs: list[str], arena, folder: Path) -> None:
     sm.init()
     m = Mapper(arena)
     for run in runs:
+        if (SCENE / run / "trail.json").exists():            # laps driven: the floor the body was on
+            trail = [tuple(q) for q in json.loads((SCENE / run / "trail.json").read_text(encoding="utf-8"))]
+            moves = [(a, b) for a, b in zip(trail, trail[1:])
+                     if math.hypot(a[0] - b[0], a[1] - b[1]) <= 0.5 and abs(math.degrees(wrap(a[2] - b[2]))) <= 10.0]   # no turn, not the ramp
+            for a, b in moves:
+                m.drove(a, b, keep_heading=True)
+            m.update()
+            print(f"{run}: {len(moves)} moves driven")
+            continue
         for d in sorted(p for p in (SCENE / run).iterdir() if (p / "obs.json").exists() and not p.name.endswith("_arrive")):
             obs = json.loads((d / "obs.json").read_text(encoding="utf-8"))
             got, joint = place_pose(obs), obs["start"]["joint"]
@@ -90,102 +103,36 @@ def build(runs: list[str], arena, folder: Path) -> None:
     print(f"-> {folder}")
 
 
-def spin_safe(mapper: Mapper, planner: Planner) -> np.ndarray:
-    """Where the planner lets the car turn (as Planner.plan has it)."""
-    free, occ, _ = mapper.classes()
-    closed = cv2.morphologyEx(free.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)) > 0
-    return cv2.distanceTransform((closed & ~occ).astype(np.uint8), cv2.DIST_L2, 5) * sm.CELL >= planner.turn_r + sm.CELL
-
-
-def way_off(mapper: Mapper, planner: Planner, end, feet) -> dict:
-    """From the pose `end` (heading UP) at the ramp to a place where it may turn, the heading kept: straight legs sideways and
-    along (a search over the places the body fits, dear where it is tight, dear to change direction). dict(legs: the corners
-    (x, y) from `end` on, rooms: per leg the least between the body and the walls or anything occupied on the map, m).
-    Left out: the ramp's own feet (y `feet`), which the body may stand over (it does, driving on and off: FOOT_OVER_M of a
-    wedge is 2 cm high), and what the map has within WALL_BAND_M of the arena's edge: that is the wall, drawn up to 6 cm
-    thick; the wall itself is where the arena ends."""
+def body_planner(mapper: Mapper, line: float, feet) -> BodyPlanner:
+    """The map as the body meets it. What it has within WALL_BAND_M of the arena's edge is the wall (drawn up to 6 cm thick);
+    the wall itself is where the arena ends. The ramp: its line and feet as given; the body may be over the FOOT_OVER_M at each
+    end (it is, driving on and off: 2 cm high there), no wheel may, but for driving it."""
     g = mapper.grid
-    occ = mapper.classes()[1] & mapper.inside
-    occ &= (g.x > WALL_BAND_M) & (g.x < mapper.arena[0] - WALL_BAND_M) & (g.y > WALL_BAND_M) & (g.y < mapper.arena[1] - WALL_BAND_M)
-    for foot, up in ((feet[0], 1), (feet[1], -1)):
-        into = (g.y - foot) * up
-        occ &= ~((np.abs(g.x - end[0]) <= RAMP_HALF_M + 0.02) & (into >= -0.04) & (into <= FOOT_OVER_M))
-    ox, oy = g.x[occ], g.y[occ]
-
-    def room(x: float, y: float) -> float:
-        edge = min(x - planner.half[1], mapper.arena[0] - x - planner.half[1], y - planner.half[0], mapper.arena[1] - y - planner.half[0])
-        d = np.hypot(np.maximum(np.abs(ox - x) - planner.half[1], 0.0), np.maximum(np.abs(oy - y) - planner.half[0], 0.0))
-        return min(edge, float(d.min()))
-    safe = spin_safe(mapper, planner)
-    step, rooms = 0.02, {}
-
-    def at(n) -> tuple[float, float]:
-        return end[0] + n[0] * step, end[1] + n[1] * step
-
-    def fits(n) -> float:
-        if n not in rooms:
-            rooms[n] = room(*at(n))
-        return rooms[n]
-    start = (0, 0, None)
-    best, parent, heap, goal = {start: 0.0}, {}, [(0.0, 0, 0, "")], None
-    while heap:
-        c, i, j, way = heapq.heappop(heap)
-        node = (i, j, way or None)
-        if c > best.get(node, math.inf) + 1e-9:
-            continue
-        ci, cj = (int(round(v)) for v in g.ij([at((i, j))[0]], [at((i, j))[1]])[0])
-        if safe[cj, ci]:
-            goal = node
-            break
-        for di, dj, w in ((-1, 0, "x"), (1, 0, "x"), (0, -1, "y"), (0, 1, "y")):
-            n = (i + di, j + dj)
-            if abs(n[0] * step) > MAX_OFF_M or abs(n[1] * step) > MAX_OFF_M or fits(n) < SLIDE_CLEAR_M:
-                continue
-            cc = c + step * (1.0 + (0.04 / fits(n)) ** 2) + (CORNER_M if way and w != way else 0.0)
-            if cc < best.get((*n, w), math.inf) - 1e-9:
-                best[(*n, w)], parent[(*n, w)] = cc, node
-                heapq.heappush(heap, (cc, *n, w))
-    if goal is None:
-        raise Trouble(f"no way off ({end[0] * 100:.0f},{end[1] * 100:.0f}) with the heading kept on the map")
-    nodes = [goal]
-    while nodes[-1] != start:
-        nodes.append(parent[nodes[-1]])
-    nodes = nodes[::-1]
-    legs, per = [at(nodes[0])], []
-    for k in range(1, len(nodes)):
-        if k == 1 or nodes[k][2] != nodes[k - 1][2]:
-            legs.append(at(nodes[k]))
-            per.append(fits(nodes[k][:2]))
-        else:
-            legs[-1] = at(nodes[k])
-            per[-1] = min(per[-1], fits(nodes[k][:2]))
-    return dict(legs=legs, rooms=per)
-
-
-def plan_only(mapper: Mapper, planner: Planner, off, on, folder: Path) -> None:
-    pose, trail = (*off["legs"][-1], UP), [(*q, UP) for q in off["legs"]]
-    goal = (*on["legs"][-1], UP)
-    plan = None
-    for _ in range(12):
-        plan = planner.plan(mapper, pose, home=goal)
-        print("  " + plan_text(plan))
-        if plan["kind"] != "move":
-            break
-        pose = (*plan["to"], plan["yaw"])
-        trail.append(pose)
-    trail += [(*q, UP) for q in on["legs"][::-1]]
-    cv2.imwrite(str(folder / "way_round.png"), draw(mapper, None, trail, "the way round, if every move were exact"))
-    print(f"-> {folder / 'way_round.png'}")
+    free, occ, _ = mapper.classes()
+    band = (g.x < WALL_BAND_M) | (g.x > mapper.arena[0] - WALL_BAND_M) | (g.y < WALL_BAND_M) | (g.y > mapper.arena[1] - WALL_BAND_M)
+    ramp = (np.abs(g.x - line) <= RAMP_HALF_M) & (g.y >= feet[0]) & (g.y <= feet[1])
+    thin = ramp & ((g.y <= feet[0] + FOOT_OVER_M) | (g.y >= feet[1] - FOOT_OVER_M))
+    around = (np.abs(g.x - line) <= RAMP_HALF_M + 0.03) & (g.y >= feet[0] - 0.04) & (g.y <= feet[1] + 0.04)     # as drawn on the map
+    ends = around & ((g.y <= feet[0] + FOOT_OVER_M) | (g.y >= feet[1] - FOOT_OVER_M))
+    # the body's room is kept from the ramp's sides and from where it is higher, but not from the thin ends it is over
+    high = ramp & (g.y > feet[0] + FOOT_OVER_M + CLEAR_M) & (g.y < feet[1] - FOOT_OVER_M - CLEAR_M)
+    occ = (occ & mapper.inside & ~band & ~ramp & ~around) | high | ~mapper.inside
+    closed = cv2.morphologyEx(free.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)) > 0
+    passable = (closed | band | ends) & mapper.inside & ~occ & ~(ramp & ~thin)
+    out = BodyPlanner(g, sm.BODY, occ, passable, ramp)
+    out.tall |= ramp                  # an echo may come off its side: no wall is measured across it
+    return out
 
 
 class Lap:
-    def __init__(self, rig, car, mapper, planner, root: Path, line_x: float, say):
-        self.rig, self.car, self.mapper, self.planner = rig, car, mapper, planner
-        self.root, self.line, self.say = root, line_x, say
+    def __init__(self, rig, car, mapper, body: BodyPlanner, root: Path, line_x: float, foot_y: float, say):
+        self.rig, self.car, self.mapper, self.body = rig, car, mapper, body
+        self.root, self.line, self.foot_y, self.say = root, line_x, foot_y, say
         self.arena = mapper.arena
         self.n = 0
         self.pose = None
         self.trail: list = []
+        self.unsure = self.stops = 0
         self.fcam = sm.CAMS["front"][0]
 
     def at(self, text: str) -> None:
@@ -193,130 +140,218 @@ class Lap:
         self.trail.append(p)
         self.say(f"  {text}: ({p[0] * 100:.1f},{p[1] * 100:.1f}) cm heading {math.degrees(p[2]):+.1f}")
 
-    def look(self, what: str) -> None:
-        """The pose from the front and rear tags, else from the gimbal's; it must be near the dead reckoning."""
-        self.n += 1
-        folder = self.root / f"{self.n:03d}"
-        folder.mkdir()
-        att = stand(self.car, self.rig)
-        self.rig.frames = {}
-        obs = dict(start=self.rig.csi(folder, "start"), pans={}, imu=att)
-        got = place_pose(obs) if obs["start"]["joint"] else None
-        by = "front+rear tags"
+    def far(self, q) -> bool:
+        return math.hypot(q[0] - self.pose[0], q[1] - self.pose[1]) > JUMP_M or abs(math.degrees(wrap(q[2] - self.pose[2]))) > JUMP_DEG
 
-        def far(q) -> bool:
-            return (math.hypot(q[0] - self.pose[0], q[1] - self.pose[1]) > JUMP_M
-                    or abs(math.degrees(wrap(q[2] - self.pose[2]))) > JUMP_DEG)
-        if got is None or far(got):
-            obs = self.rig.capture(folder, [-90.0, -45.0, 0.0, 45.0, 90.0])
-            got, by = place_pose(obs), "tags, the gimbal's too"
-            self.rig.point(0.0)
-        if got is None:
-            raise Trouble(f"{what}: no tags in view")
-        if far(got):
-            raise Trouble(f"{what}: the tags put it at ({got[0] * 100:.0f},{got[1] * 100:.0f}) {math.degrees(got[2]):+.0f} deg, the move "
-                          f"should have ended at ({self.pose[0] * 100:.0f},{self.pose[1] * 100:.0f}) {math.degrees(self.pose[2]):+.0f}")
+    def take(self, got, what: str, by: str) -> None:
         d = math.hypot(got[0] - self.pose[0], got[1] - self.pose[1])
         self.pose = (float(got[0]), float(got[1]), float(got[2]))
         self.at(f"{what} ({by}, {d * 100:.1f} cm from the dead reckoning)")
 
-    def slide(self, way: str, d: float) -> None:
-        """d m, the heading kept; self.pose by dead reckoning."""
+    def look(self, what: str) -> None:
+        """The pose from all the tags, the gimbal's too."""
+        from wall_fix import wall_pose
+        att = stand(self.car, self.rig)
+        self.n += 1
+        folder = self.root / f"{self.n:03d}"
+        obs = self.rig.capture(folder, [-90.0, -45.0, 0.0, 45.0, 90.0])
+        obs["imu"] = att
+        walls = wall_pose(folder, obs, self.arena)           # x, y from the walls' echoes where there are any, the rest the tags'
+        got = walls["pose"] if walls else place_pose(obs)
+        self.rig.point(0.0)
+        if got is None:
+            raise Trouble(f"{what}: no tags in view")
+        if self.far(got):
+            raise Trouble(f"{what}: the tags put it at ({got[0] * 100:.0f},{got[1] * 100:.0f}) {math.degrees(got[2]):+.0f} deg, the move "
+                          f"should have ended at ({self.pose[0] * 100:.0f},{self.pose[1] * 100:.0f}) {math.degrees(self.pose[2]):+.0f}")
+        self.take(got, what, "tags, the gimbal's too")
+
+    def slide(self, way: str, d: float, go_on: bool = False) -> None:
+        """d m, the heading kept; self.pose by dead reckoning. Stopped early it is trouble; with go_on, stopped by the
+        ultrasonic it is not, MAX_STOPS times: where it is then and the way from there are found again."""
         if d < NEAR_M:
             return
         pan = {"forward": 0.0, "left": 90.0, "right": -90.0}.get(way)
         if pan is not None and self.rig.pan_deg != pan:
             self.rig.point(pan)
             time.sleep(1.0)                  # the ultrasonic's median still holds the last direction
-        done, dyaw, why = self.car.slide(way, d, self.planner.half)
+        done, dyaw, why = self.car.slide(way, d, self.body.half)
         a = self.pose[2] + dyaw / 2.0 + math.radians({"forward": 0.0, "left": 90.0, "right": -90.0, "back": 180.0}[way])
         self.pose = (self.pose[0] + done * math.cos(a), self.pose[1] + done * math.sin(a), wrap(self.pose[2] + dyaw))
         self.say(f"  slid {way} {done * 100:.1f} of {d * 100:.1f} cm, heading {math.degrees(dyaw):+.1f}" + (f"; STOPPED: {why}" if why else ""))
         if why:
-            raise Trouble(f"slide {way}: {why}")
+            self.stops += 1
+            if not go_on or not why.startswith("ultrasonic") or self.stops > MAX_STOPS:
+                raise Trouble(f"slide {way}: {why}")
 
-    def to(self, axis: int, goal: float, measure, what: str, exact: float = EXACT_M) -> None:
-        """Heading about UP: sideways (axis 0) or along (1) until `measure` has it within `exact` m of goal, in pieces."""
-        for _ in range(6):
-            d = goal - self.pose[axis]
-            if abs(d) <= exact:
-                return
-            self.slide((("right", "left"), ("forward", "back"))[axis][d < 0], min(abs(d), SLIDE_PIECE_M if axis == 0 else 0.45))
-            measure(what)
-        if abs(goal - self.pose[axis]) > 2 * exact:
-            raise Trouble(f"{what}: {'xy'[axis]} = {goal * 100:.0f} cm not reached in 6 moves")
+    def wall_in_view(self, wall: str) -> float | None:
+        """The pan (deg) that turns the ultrasonic square on this wall, if it can and the map has nothing before the wall."""
+        normal = {"right": 0.0, "top": 90.0, "left": 180.0, "bottom": -90.0}[wall]
+        x, y, yaw = self.pose
+        pan = math.degrees(wrap(math.radians(normal) - yaw))
+        if abs(pan) > 90.0 + PAN_OVER_DEG:
+            return None
+        pan = max(-90.0, min(90.0, pan))
+        a = yaw + math.radians(pan)
+        sx, sy = x + SONIC_PIVOT_M * math.cos(yaw) + SONIC_ARM_M * math.cos(a), y + SONIC_PIVOT_M * math.sin(yaw) + SONIC_ARM_M * math.sin(a)
+        far = {"right": self.arena[0] - sx, "top": self.arena[1] - sy, "left": sx, "bottom": sy}[wall]
+        if far > ECHO_MAX_M:
+            return None
+        for off in (-12.0, -6.0, 0.0, 6.0, 12.0):
+            for d in np.arange(0.02, far - WALL_BAND_M, 0.01):
+                i, j = (int(round(float(v))) for v in self.mapper.grid.ij([sx + d * math.cos(a + math.radians(off))], [sy + d * math.sin(a + math.radians(off))])[0])
+                if self.body.tall[j, i]:
+                    return None
+        return pan
 
-    def echoes(self, what: str, walls=("top", "right")) -> None:
-        """At the ramp's ends: x from the right wall's echo, y from the top wall's, the heading from the gyro."""
+    def echoes(self, what: str) -> set:
+        """x and y from the echoes off the walls near it that nothing hides; returns the axes it has."""
         from scene_capture import SONIC_FRESH_S
         from wall_fix import wall_echoes
-        pans = {}
-        for wall in walls:
-            pan = {"top": 0.0, "right": -90.0}[wall]
-            if self.rig.pan_deg != pan:
+        pans, axes = {}, {}
+        for wall, axis in (("top", 1), ("right", 0), ("bottom", 1), ("left", 0)):
+            pan = self.wall_in_view(wall) if axis not in axes else None
+            if pan is None:
+                continue
+            axes[axis] = wall
+            if self.rig.pan_deg is None or abs(self.rig.pan_deg - pan) > 0.5:
                 self.rig.point(pan)
             time.sleep(SONIC_FRESH_S)
-            pans[f"{pan:+.0f}"] = dict(sonic_cm=self.rig.sonic())
-        got = {w: c for w, _axis, c, _d in wall_echoes(dict(pans=pans), (0.0, 0.0, self.pose[2]), self.arena)}
-        new = (got.get("right", self.pose[0]), got.get("top", self.pose[1]), self.pose[2])
-        missing = [w for w in walls if w not in got]
-        if missing or max(abs(new[0] - self.pose[0]), abs(new[1] - self.pose[1])) > ECHO_JUMP_M:
-            raise Trouble(f"{what}: the echoes put it at ({new[0] * 100:.1f},{new[1] * 100:.1f}), not near "
-                          f"({self.pose[0] * 100:.1f},{self.pose[1] * 100:.1f}) cm" + (f"; none off the {missing} wall" if missing else ""))
-        self.pose = new
-        self.at(f"{what} (echoes: {', '.join(walls)})")
+            pans[f"{pan:+.1f}"] = dict(sonic_cm=self.rig.sonic())
+        new, done = list(self.pose), []
+        for wall, axis, c, _d in wall_echoes(dict(pans=pans), (0.0, 0.0, self.pose[2]), self.arena):
+            if axes.get(axis) == wall:
+                if abs(c - self.pose[axis]) > ECHO_JUMP_M:
+                    raise Trouble(f"{what}: the {wall} wall's echo puts it at {'xy'[axis]} = {c * 100:.1f}, the dead reckoning at {self.pose[axis] * 100:.1f} cm")
+                new[axis] = c
+                done.append(wall)
+        self.pose = tuple(new)
+        self.at(f"{what} (echoes: {', '.join(done) or 'none'})")
+        return {a for a, w in axes.items() if w in done}
 
-    def before_foot(self, foot_y: float) -> None:
-        """In front of the ramp: y from its foot line in the front camera's picture; moved until the nose is right before it."""
-        from ahead import foot_ahead
-        from scene_capture import csi_fresh, steady_pair
-        for n in range(3):
-            f = foot_ahead(self.fcam, steady_pair(lambda after: csi_fresh(self.rig.grabbers["front"], after))[0])
-            if f is None:
-                raise Trouble("in front of the ramp: no foot line in the front camera's picture")
-            if f["foot_m"] is None:
-                self.say("  the ramp's foot is under the front camera's picture: back")
-                self.slide("back", 0.02)
-                continue
-            self.pose = (self.pose[0], foot_y - f["foot_m"], self.pose[2])
-            self.at(f"in front of the ramp (its foot {f['foot_m'] * 100 - self.planner.half[0] * 100:.1f} cm before the nose, {f['off_deg']:+.1f} deg off square)")
-            d = ENTRY_Y - self.pose[1]
-            if abs(d) <= 0.015:
+    def where(self, what: str) -> None:
+        """Where it is after a move: from the front and rear cameras' tags where they see enough of them; else from the walls'
+        echoes; what neither gives, from the gimbal's tags."""
+        att = stand(self.car, self.rig)
+        self.n += 1
+        folder = self.root / f"{self.n:03d}"
+        folder.mkdir()
+        self.rig.frames = {}
+        obs = dict(start=self.rig.csi(folder, "start"), pans={}, imu=att)
+        joint = obs["start"]["joint"]
+        if joint is not None and len(joint["tags"]) >= MIN_TAGS:
+            got = place_pose(obs)
+            if got is not None and not self.far(got):
+                self.take(got, what, f"{len(joint['tags'])} front+rear tags")
+                self.unsure = 0
                 return
-            if abs(d) > 0.07:
-                raise Trouble("that is not in front of the ramp")
+        axes = self.echoes(what)
+        if 1 not in axes and 0 in axes and self.ramp_foot():
+            axes.add(1)
+        if axes == {0, 1}:
+            self.unsure = 0
+            return
+        if axes and self.unsure < MAX_UNSURE:
+            self.unsure += 1                  # one axis measured, the other dead reckoned, for a few moves
+            return
+        self.look(what)
+        self.unsure = 0
+
+    def ramp_foot(self) -> bool:
+        """y from the ramp's foot, where the car faces it and the front camera sees it (x from the right wall's echo)."""
+        from ahead import edge_behind
+        from scene_capture import csi_fresh, steady_pair
+        if abs(math.degrees(wrap(self.pose[2] - UP))) > FACE_DEG or self.pose[1] > self.foot_y:
+            return False
+        img = steady_pair(lambda after: csi_fresh(self.rig.grabbers["front"], after))[0]
+        y = edge_behind(self.fcam, img, self.pose, self.line - RAMP_HALF_M + 0.01, self.line + RAMP_HALF_M - 0.025, self.foot_y)
+        if y is None:
+            return False
+        if abs(y - self.pose[1]) > ECHO_JUMP_M:
+            raise Trouble(f"the ramp's foot puts it at y = {y * 100:.1f}, the dead reckoning at {self.pose[1] * 100:.1f} cm")
+        self.pose = (self.pose[0], y, self.pose[2])
+        self.at(f"the ramp's foot {(self.foot_y - y - self.body.half[0]) * 100:.1f} cm before the nose")
+        return True
+
+    def before_foot(self) -> None:
+        """In front of the ramp: the nose right before its foot, by the front camera."""
+        backed = 0
+        for _ in range(5):
+            if not self.ramp_foot():
+                if backed == 2 or self.pose[1] < ENTRY_Y - 0.02:
+                    raise Trouble("in front of the ramp: the front camera does not see its foot")
+                self.say("  the ramp's foot is not in the front camera's picture (under it?): back 2 cm")
+                self.slide("back", 0.02)
+                backed += 1
+                continue
+            d = ENTRY_Y - self.pose[1]
+            if abs(d) <= 0.02:
+                return
             self.slide("forward" if d > 0 else "back", abs(d))
+        raise Trouble("in front of the ramp: not brought to its foot")
 
     def go_to(self, goal) -> None:
-        """As the explorer goes home (explore_map.explore), over the map's floor where it may turn."""
-        for _ in range(12):
-            plan = self.planner.plan(self.mapper, self.pose, home=goal)
-            self.say("  plan: " + plan_text(plan))
-            if plan["kind"] == "shift":
-                self.slide(plan["way"], plan["d"])
-                self.look("after the slide")
-                continue
-            if plan["kind"] == "look":
-                turned = self.car.turn(wrap(goal[2] - self.pose[2]))
-                self.pose = (*self.pose[:2], wrap(self.pose[2] + turned))
-                self.look("turned to the ramp's heading")
+        """The way from where it is, its first leg driven, where it is now, the way again (body_plan.py)."""
+        for _ in range(MAX_LEGS):
+            if math.hypot(goal[0] - self.pose[0], goal[1] - self.pose[1]) <= THERE_M and abs(math.degrees(wrap(goal[2] - self.pose[2]))) <= THERE_DEG:
                 return
-            if plan["kind"] != "move":
-                raise Trouble(plan_text(plan))
-            self.rig.point(0.0)
-            turned = self.car.turn(wrap(plan["yaw"] - self.pose[2]))
-            self.pose = (*self.pose[:2], wrap(self.pose[2] + turned))
-            time.sleep(0.8)                  # the ultrasonic's median: ahead as it now stands
+            t0 = time.monotonic()
+            p = self.body.plan(self.pose, goal)
+            if p is None:
+                raise Trouble(f"no way from ({self.pose[0] * 100:.1f},{self.pose[1] * 100:.1f}) {math.degrees(self.pose[2]):+.0f} deg on the map "
+                              f"(room where it stands {self.body.at(*self.pose) * 100:.1f} cm)")
+            if not p["legs"]:
+                return
+            self.say(f"  plan: {legs_text(p)} [{time.monotonic() - t0:.1f} s, {p['nodes']} nodes]")
+            kind, amount = p["legs"][0]
+            if kind.startswith("turn"):
+                small = abs(math.degrees(amount)) < HEADING_OK_DEG          # Car.turn leaves those out
+                part = p["rooms"][0] < TURN_ROOM_M and abs(math.degrees(amount)) > TURN_PART_DEG
+                if part:                              # in a tight place the centre's wandering matters: a part, look, the rest
+                    amount = math.copysign(math.radians(TURN_PART_DEG), amount)
+                if not small:
+                    self.turn(amount)
+                if len(p["legs"]) == 1 and small:
+                    return
+                if not small and (abs(math.degrees(amount)) >= TURN_LOOK_DEG or len(p["legs"]) == 1):
+                    self.where("turned")
+                    continue
+                if len(p["legs"]) == 1:
+                    return
+                kind, amount = p["legs"][1]          # never another turn: body_plan makes one of them
+            d = min(amount, PIECE_M[kind])
             a = self.pose
-            self.slide("forward", plan["d"])
-            self.look("arrived")
-            along = (self.pose[0] - a[0]) * math.cos(a[2]) + (self.pose[1] - a[1]) * math.sin(a[2])
-            text = self.car.learn(plan["d"], along)
-            if text:
-                self.say("  " + text)
-        raise Trouble("not there after 12 moves")
+            self.slide(kind, self.long_ok(kind, d), go_on=True)
+            d = math.hypot(self.pose[0] - a[0], self.pose[1] - a[1])
+            unsure = self.unsure
+            self.where("arrived")
+            if kind == "forward" and unsure == self.unsure == 0:
+                along = (self.pose[0] - a[0]) * math.cos(a[2]) + (self.pose[1] - a[1]) * math.sin(a[2])
+                text = self.car.learn(d, along)
+                if text:
+                    self.say("  " + text)
+        raise Trouble(f"not there after {MAX_LEGS} legs")
 
-    def run(self, off: dict, on: dict, feet) -> None:
+    def long_ok(self, kind: str, d: float) -> float:
+        """d, or less where the drive running long (explore_map OVERSHOOT) would bring the body too near something: then it
+        goes most of the way, looks, and goes the rest."""
+        a = self.pose[2] + math.radians(WAY[kind])
+        while d > 0.05:
+            e = d * (1.0 + OVERSHOOT[0]) + OVERSHOOT[1]
+            if self.body.at(self.pose[0] + e * math.cos(a), self.pose[1] + e * math.sin(a), self.pose[2]) >= LONG_CLEAR_M:
+                break
+            d -= 0.02
+        return d
+
+    def turn(self, angle: float) -> None:
+        turned = self.car.turn(angle)
+        self.pose = (*self.pose[:2], wrap(self.pose[2] + turned))
+        self.say(f"  turned {math.degrees(turned):+.1f} of {math.degrees(angle):+.1f} deg")
+        if abs(math.degrees(angle)) >= 3.0 and abs(math.degrees(turned - angle)) > 10.0:
+            raise Trouble("the turn did not end where it should")
+        time.sleep(0.8)                              # the ultrasonic's median: ahead as it now stands
+
+    def run(self) -> None:
         from ramp_test import align, drive
         folder = self.root / f"{self.n:03d}_ramp"
         folder.mkdir()
@@ -331,27 +366,13 @@ class Lap:
         self.say(f"  ramp: {ran:.1f} s, {why}; {track.text()}")
         if not (track.went_up and track.went_down) or why is None or not (why.startswith("over") or why.startswith("ultrasonic")):
             raise Trouble("it is not over the ramp")
-        # off the ramp's end by the echoes
-        self.pose = (self.line, EXIT_Y - 0.02, UP + rest + math.radians(turned))
-        self.echoes("behind the ramp")
-        self.to(1, EXIT_Y, self.echoes, "behind the ramp")
-        legs = off["legs"]
-        for k, (a, b) in enumerate(zip(legs, legs[1:])):
-            axis = int(abs(b[1] - a[1]) > abs(b[0] - a[0]))
-            self.to(axis, b[axis], self.echoes if k == 0 else self.look, "off the ramp's end")
-        self.go_to((*on["legs"][-1], UP))
-        # to its front: the corners backwards, the last leg by the right wall's echo
-        legs = on["legs"][::-1]
-        for k, (a, b) in enumerate(zip(legs, legs[1:])):
-            axis, last = int(abs(b[1] - a[1]) > abs(b[0] - a[0])), k == len(legs) - 2
-            if last:
-                self.to(0, b[0] - ENTRY_SHORT_M, lambda what: self.echoes(what, ("right",)), "to the ramp's front", 0.02)
-            else:
-                # a heading e off +90 carries the slide after this one sin(e) of its way up or down: begun that much lower
-                side = legs[k + 2][0] - b[0] if axis == 1 else 0.0
-                self.to(axis, b[axis] - side * math.sin(self.pose[2] - UP), self.look, "to the ramp's front")
+        # about where the drive ends: the echo that stopped it, the gyro; the walls' echoes or the tags then say where
+        self.pose = (self.line, EXIT_Y, UP + rest + math.radians(turned))
+        self.unsure = self.stops = 0
+        self.where("over the ramp")
+        self.go_to((self.line - ENTRY_SHORT_M, ENTRY_Y, UP))
         self.rig.point(0.0)
-        self.before_foot(feet[0])
+        self.before_foot()
 
 
 def main() -> None:
@@ -369,15 +390,18 @@ def main() -> None:
         build(opts.build, arena, opts.map)
         return
     sm.init()
-    mapper, planner = load_map(opts.map, arena), Planner(sm.Grid(), sm.BODY)
-    line = opts.line / 100.0
-    feet = [v / 100.0 for v in opts.feet]
-    off, on = way_off(mapper, planner, (line, EXIT_Y, UP), feet), way_off(mapper, planner, (line, ENTRY_Y, UP), feet)
-    text = "\n".join(f"{name}: " + ", ".join(f"({x * 100:.0f},{y * 100:.0f})" for x, y in w["legs"]) + " cm, room per leg "
-                     + ", ".join(f"{q * 100:.1f}" for q in w["rooms"]) + " cm" for name, w in (("off the ramp", off), ("to its front, backwards", on)))
+    mapper, line, feet = load_map(opts.map, arena), opts.line / 100.0, [v / 100.0 for v in opts.feet]
+    body = body_planner(mapper, line, feet)
     if not opts.arm:
-        print(text)
-        plan_only(mapper, planner, off, on, opts.map)
+        t0 = time.monotonic()
+        a = (line, EXIT_Y, UP)
+        p = body.plan(a, (line - ENTRY_SHORT_M, ENTRY_Y, UP))
+        if p is None:
+            raise SystemExit(f"no way round on the map (room behind the ramp {body.at(*a) * 100:.1f} cm)")
+        print(f"from behind the ramp to its front: {legs_text(p)}; room per leg " + ", ".join(f"{q * 100:.1f}" for q in p["rooms"])
+              + f" cm; {p['nodes']} nodes, {time.monotonic() - t0:.1f} s")
+        cv2.imwrite(str(opts.map / "way_round.png"), draw(mapper, None, [a, *p["poses"]], "the way round, if every move were exact"))
+        print(f"-> {opts.map / 'way_round.png'}")
         return
 
     from buzzer import Buzzer
@@ -402,7 +426,6 @@ def main() -> None:
             time.sleep(0.15)
 
     say("command: " + " ".join(sys.argv))
-    say(text)
     rig = car = lap = None
     try:
         rig = Rig(15.0)
@@ -415,14 +438,14 @@ def main() -> None:
         say(f"gyro z bias {bias:+.3f} deg/s (noise {std:.3f})")
         if std > 0.3:
             raise Trouble("the car was not still")
-        lap = Lap(rig, car, mapper, planner, root, line, say)
+        lap = Lap(rig, car, mapper, body, root, line, feet[0], say)
         for k in range(1, opts.laps + 1):
             v = read_battery_voltage()
             say(f"\nlap {k} of {opts.laps}, battery {v} V")
             if v is None or v < MIN_BATTERY_V:
                 raise Trouble("the battery is low")
             t0 = time.monotonic()
-            lap.run(off, on, feet)
+            lap.run()
             say(f"lap {k} done in {time.monotonic() - t0:.0f} s")
             beep(1)
         say("all laps done")
