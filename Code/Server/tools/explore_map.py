@@ -824,6 +824,7 @@ def explore(opts) -> None:
     except BaseException as exc:
         live.close(f"相機打不開：{exc}")
         raise
+    live.preview()
     car = None
     # Qt aborts the whole program (no exception) when there is no display: only open a window where there is one
     window = None if opts.no_window or viewer_open() or not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) else "explore map"
@@ -860,6 +861,7 @@ def explore(opts) -> None:
                     why = f"worth (cm^2) {w['worth_cm2']}, for the tags {w['for_tags']}, tags {w['tags']}"
                 say(f"\nstop {place}: looking ({len(pans)} pans: {' '.join(f'{p:+.0f}' for p in pans)}; {why}) ...")
                 t0 = time.monotonic()
+                live.put(path=[], goal=None)             # the last plan: driven, or to be made anew from this look
                 live.doing(f"第 {looks} 站：停下來看四周（雲台 {len(pans)} 個角度）", f"最多 {opts.stops} 站")
                 att = stand(car, rig)
                 obs = rig.capture(root / place, pans)
@@ -999,6 +1001,7 @@ def explore(opts) -> None:
                     mapper.drove(start_of_drive, real)
                     pose, dr_moves = real, 0
                     trail[-1] = real
+                    live.put(pose=pose, trail=list(trail))
                 if why is None and plan.get("reaches_goal"):
                     free_, occ_, _u = mapper.classes()
                     circle = np.hypot(mapper.grid.x - pose[0], mapper.grid.y - pose[1]) <= planner.turn_r

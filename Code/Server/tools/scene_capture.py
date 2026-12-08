@@ -150,6 +150,7 @@ class Rig:
         self.pans = [float(p) for p in np.arange(-90.0, 90.0 + 1e-6, step)]
         self.loc = ArucoLocalizer(self.arena, self.car)
         self.tilt = None   # the car's (nose up, right side up) degrees from an IMU, set by the caller: the CSI fits stand it so
+        self.progress = None   # called with (folder, obs) during capture(), for a window (live_view.Live.looked)
         self.loc.kd("gimbal", 640, 480)
         from safe_surround_cruise import SafetySensors
         from servo import Servo, load_gimbal_home, load_left_90_pan, load_right_90_pan
@@ -225,6 +226,8 @@ class Rig:
         obs["start"] = self.csi(folder, "start")
         start_frames = dict(self.frames)
         print(f"  front+rear at start: {pose_text(obs['start']['joint'])}", flush=True)
+        if self.progress is not None:
+            self.progress(folder, obs)
         for pan in (self.pans if pans is None else pans):
             self.point(pan)
             arrived = time.monotonic()
@@ -239,6 +242,8 @@ class Rig:
             flag = "" if diff <= SAME_FRAME else f"  FRAMES DISAGREE ({diff:.1f})"
             echo_txt = f"{np.median(echo):5.1f} cm" if echo else "no echo "
             print(f"  pan {pan:+4.0f}: sonic {echo_txt}  tags {sorted(found) or '-'}{flag}", flush=True)
+            if self.progress is not None:
+                self.progress(folder, obs)
         self.point(0.0)
         obs["end"] = self.csi(folder, "end", start_frames)
         obs["checks"] = self.checks(obs)

@@ -7,11 +7,15 @@ live_map.png and the two cameras' pictures into its run's folder (class Live), t
 times a second) has the run's folder, the IMU and the motors: the car's IMU window (gy95t_viewer.py) shows all this itself, it
 lets go of the IMU and the cameras while a driving program runs. Where that one is open, no other window opens.
 
+Between two poses from the tags the window's car moves by the motors' commands and the gyro (Live._move), and what a sweep has
+seen so far is drawn before the map has it (Live.preview, look_preview.py). Neither is used for driving.
+
     python3 tools/live_view.py route_follow_debug/scene/ramp_find-...       # the window alone, for a run (again)
 """
 from __future__ import annotations
 
 import json
+import math
 import os
 import signal
 import subprocess
@@ -25,6 +29,7 @@ SCALE = 4                 # px per map cell (1 cm)
 PERIOD_S = 0.5
 SHARED = Path("/dev/shm/car_live.json")
 SHARED_S = 0.1
+COAST_S = 0.5             # after the wheels have stopped the car may still turn a little
 RAMP_BGR = (200, 120, 0)
 
 
@@ -66,9 +71,11 @@ class Live:
 
     def __init__(self, root: Path, rig=None, window: bool = True):
         self.root, self.rig = Path(root), rig
-        self.state = dict(doing="", why="", events=[], pose=None, trail=[], path=[], goal=None, edges=[], since=time.time(), over=False)
+        self.state = dict(doing="", why="", events=[], pose=None, trail=[], path=[], goal=None, edges=[], since=time.time(), over=False, look=None)
         self.lock = threading.Lock()
         self.ended, self.car = False, None
+        self.at, self.before = None, None        # the car's pose now as estimated for the window; the sample it was moved on from
+        self.helper, self.lost = None, False
         try:
             signal.signal(signal.SIGINT, signal.default_int_handler)     # the IMU window's stop button, however this was started
         except ValueError:
@@ -109,6 +116,53 @@ class Live:
     def put(self, **values) -> None:
         with self.lock:
             self.state.update(values)
+            if "pose" in values:
+                self.at = values["pose"]
+
+    def preview(self) -> None:
+        """Show what a sweep has seen before the map has it: looked() from now on, and the process that works it out."""
+        try:
+            self.helper = subprocess.Popen([sys.executable, str(Path(__file__).with_name("look_preview.py")), str(self.root), str(os.getpid())],
+                                           stdin=subprocess.DEVNULL, start_new_session=True)
+            self.rig.progress = self.looked
+        except OSError as exc:
+            print(f"no preview: {exc!r}", flush=True)
+
+    def looked(self, folder: Path, obs: dict) -> None:
+        """scene_capture.Rig.capture, after its first pictures and after every pan (its picture is on the disk)."""
+        try:
+            with self.lock:
+                look = self.state["look"]
+                if look is None or look["place"] != folder.name:
+                    q, pose = obs["start"]["joint"], self.state["pose"]
+                    if q is not None:
+                        pose = self.state["pose"] = self.at = (q["x"], q["y"], q["yaw"])
+                    if pose is None:
+                        return
+                    look = dict(place=folder.name, pose=[float(v) for v in pose], tilt=[float(v) for v in self.rig.tilt or (0.0, 0.0)])
+                self.state["look"] = dict(look, pans=[float(p) for p in obs["pans"]])
+        except Exception as exc:  # noqa: BLE001
+            print(f"live view: {exc!r}", flush=True)
+
+    def _move(self) -> None:
+        """self.at moved on by what the wheels were told and the gyro turned since the last call. Only for the window: after every
+        move the program puts the pose it has from the tags."""
+        car, t = self.car, time.monotonic()
+        pwm, deg = [float(v) for v in car.pwm], car.imu.yaw_integral()[0]
+        before, self.before = self.before, (t, pwm, deg, t if any(pwm) else self.before[3] if self.before else 0.0)
+        if before is None or t - before[3] > COAST_S:      # it stands: the gyro's drift is not a turn
+            return
+        with self.lock:
+            if self.at is None:
+                return
+            side = (-1.0, 1.0, 1.0, -1.0)
+            fwd = [float(v) for v in car.fwd]
+            ahead = car.vf * car.scale * sum(a * b for a, b in zip(before[1], fwd)) / sum(b * b for b in fwd)
+            left = car.strafe * sum(a * b for a, b in zip(before[1], side)) / 4.0 / float(car.motion.get("strafe_pwm", 1200))
+            x, y, yaw = (float(v) for v in self.at)
+            turned, dt = math.radians(deg - before[2]), t - before[0]
+            a = yaw + turned / 2.0
+            self.at = (x + (ahead * math.cos(a) - left * math.sin(a)) * dt, y + (ahead * math.sin(a) + left * math.cos(a)) * dt, yaw + turned)
 
     def map(self, mapper, occ=None) -> None:
         import cv2
@@ -119,6 +173,7 @@ class Live:
         img[free], img[occ], img[mapper.ramp_mask], img[~mapper.inside] = 254, 0, RAMP_BGR, (120, 120, 120)
         img = cv2.resize(img[::-1], None, fx=SCALE, fy=SCALE, interpolation=cv2.INTER_NEAREST)
         replace(self.root / "live_map.png", cv2.imencode(".png", img)[1].tobytes())
+        self.put(look=None)                      # the map has it now
 
     def _write(self) -> None:
         with self.lock:
@@ -135,7 +190,14 @@ class Live:
                 out["imu"] = dict(acc=[round(v * 2048) for v in i.acc_g], gyr=[round(v * 16.4) for v in i.gyro_dps], mag=[round(v * 1000) for v in i.mag_gauss],
                                   roll=i.rpy_deg[0], pitch=i.rpy_deg[1], yaw=i.rpy_deg[2], temp=i.temperature_c, level=i.mag_level)
                 out["turned"] = self.car.imu.yaw_integral()
-        replace(SHARED, json.dumps(out).encode())
+            try:
+                self._move()
+                out["at"] = self.at
+            except Exception as exc:  # noqa: BLE001   the rest must go out: without it the IMU window takes the port back
+                if not self.lost:
+                    print(f"live view: {exc!r}", flush=True)
+                self.lost = True
+        replace(SHARED, json.dumps(out, default=float).encode())
 
     def _run(self) -> None:
         import cv2
@@ -160,9 +222,11 @@ class Live:
 
     def close(self, text: str) -> None:
         self.doing(text)
-        self.put(over=True, path=[], goal=None)
+        self.put(over=True, path=[], goal=None, look=None)
         self.ended = True
         self.thread.join(2.0)
+        if self.helper is not None:
+            self.helper.terminate()
         try:
             self._write()
         except OSError:

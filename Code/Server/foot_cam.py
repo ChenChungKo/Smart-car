@@ -74,6 +74,7 @@ EDGE_ROWS = 5          # ... the lamps' light and a wall's mirror image dim the 
 LONE_COLUMNS, LONE_ROWS = 3, 14   # a foot needs two more within this many scanned columns and rows of it
 COLUMN_STEP = 4
 VIEW_DEG = 40.0       # use columns this far off the camera axis; the fisheye edge is the least accurate
+SHADING_FILE = "colour_shading.npz"     # a fixed camera's lens: how far its floor is off in log(R/G), log(B/G), per pixel (tools/front_body.py)
 BODY_ROWS_FILE = "body_rows.json"   # per pixel column of a fixed camera, the lowest row that is not the car itself
 WALL_BAND_M = 0.05     # feet this near the arena's edge (or beyond it) are a wall's
 LABEL_RANGE_M = 0.80   # outlines nearer than this get their range written under them
@@ -215,6 +216,10 @@ class FootCamera:
         self.view_deg = VIEW_DEG if camera == "gimbal" else float(car.get("max_off_axis_deg", 55.0))
         self.columns = np.arange(COLUMN_STEP // 2, WIDTH, COLUMN_STEP)
         self.end = np.full(len(self.columns), HEIGHT - 1)      # per column the lowest row of the scene
+        self.shading = None
+        if camera != "gimbal" and (folder / SHADING_FILE).exists():
+            with np.load(folder / SHADING_FILE) as s:
+                self.shading = (s["u"], s["v"])
         self.blue_only = BLUE_ONLY     # a camera's colours are its own: the front CSI shows the floor bluer (0.0-0.3)
         body = folder / BODY_ROWS_FILE
         if camera != "gimbal" and body.exists():
@@ -389,6 +394,8 @@ class FootCamera:
         img = bgr if bgr.shape[1] == WIDTH else cv2.resize(bgr, (WIDTH, HEIGHT), interpolation=cv2.INTER_AREA)
         f = cv2.GaussianBlur(img, (5, 5), 0)[:, self.columns].astype(np.float32) + 1.0
         u, v = np.log(f[:, :, 2] / f[:, :, 1]), np.log(f[:, :, 0] / f[:, :, 1])
+        if self.shading is not None:                        # the front fisheye: green in the middle, pink to the sides (0.25 across one floor)
+            u, v = u - self.shading[0], v - self.shading[1]
         y = f.max(axis=2)
         below = (self.grid_rows > self.horizon[None, :] + 4) & self.valid
         lit = below & (y > max(MIN_LIT, 0.4 * _share(y[below], 0.95)))      # the floor is among the brightest things down there

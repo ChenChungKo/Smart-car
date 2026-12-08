@@ -1246,7 +1246,7 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
         if size < 200:
             return
         map_box["panel"] = MapPanel(right, size, bg, fg, ("Consolas", 9 if small else 10), side,
-                                     ("Consolas", 13) if side is not None else None, map_box.get("side_width", 0))
+                                     ("Consolas", 13) if side is not None else None, map_box.get("side_width", 0), gimbal)
         map_box["panel"].frame.pack(anchor="w", pady=(8, 0))
 
     def place_and_center():

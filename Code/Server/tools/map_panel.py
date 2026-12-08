@@ -40,7 +40,7 @@ CAR = json.loads((SERVER / "car_nav.json").read_text(encoding="utf-8"))
 RES_M, OCCUPIED, FREE = 0.02, 0.8, -0.3          # 和 patrol/world.py 相同
 LIVE_S = 3.0
 WALL_M = 0.05
-REFRESH_MS = 200
+REFRESH_MS = 100
 SHARED = Path("/dev/shm/car_live.json")
 LIVE_CELL_PX, LIVE_MARGIN_M, LIVE_CELL_M = 4, 0.15, 0.01       # live_map.png（tools/live_view.py SCALE，stop_map 的格子）
 RAMP = (200, 120, 0)
@@ -55,20 +55,22 @@ PROGRAMS = {          # 按鈕：(指令, 開始前的提醒)
 # 顏色（BGR，深色主題）
 FLOOR, UNSEEN, SEEN_FREE, OCC = (58, 58, 58), (48, 48, 48), (70, 96, 70), (60, 60, 210)
 GRID, TRAIL, PLAN, CARC = (75, 75, 75), (40, 160, 255), (90, 200, 90), (240, 240, 240)
+LOOK_FREE, LOOK_OCC, FAN = (104, 96, 58), (110, 130, 200), (255, 169, 106)      # 這一站剛看到的（還沒進地圖）；雲台的扇形
+PIVOT_M, VIEW_DEG, VIEW_M = 0.094, 40, 0.50      # 雲台轉軸在車心前；foot_cam.VIEW_DEG、stop_map.TRUST_M：建圖用的範圍
 WALL_BLUE, WALL_GREY = (185, 120, 55), (105, 105, 105)   # 場地實際的牆：下方和右邊藍色泡棉，上方和左邊灰色
 
 
 class MapPanel:
-    def __init__(self, parent, size: int, bg: str, fg: str, font, side=None, side_font=None, side_width: int = 0):
-        """side：放「正在做什麼、位置」的框（相機下面）；沒有就放在地圖下面。"""
-        self.size, self.side = size, side
+    def __init__(self, parent, size: int, bg: str, fg: str, font, side=None, side_font=None, side_width: int = 0, gimbal=None):
+        """side：放「正在做什麼、位置」的框（相機下面）；沒有就放在地圖下面。gimbal：servo_view.Gimbal，跑車時在車上畫雲台朝哪裡。"""
+        self.size, self.side, self.gimbal = size, side, gimbal
         self.frame = tk.Frame(parent, bg=bg)
         self.view = tk.Label(self.frame, bg="#111", bd=0)
         self.view.pack()
         self.status = tk.Label(side or self.frame, text="", fg=fg if side else "#9a9a9a", bg=bg, font=side_font or font,
                                anchor="w", justify="left", wraplength=side_width or size)
         self.status.pack(fill="x")
-        tk.Label(self.frame, text="橘線 = 走過的軌跡　綠線 = 規劃路線　紅 = 有東西　綠底 = 看過是空的　深灰 = 還沒看過　藍 = 坡道",
+        tk.Label(self.frame, text="橘線 = 走過的軌跡　綠線 = 規劃路線　紅 = 有東西　綠底 = 看過是空的　深灰 = 還沒看過　藍綠 = 剛看到，還沒進地圖　藍扇形 = 雲台　藍 = 坡道",
                  fg="#777", bg=bg, font=font, anchor="w", justify="left", wraplength=size).pack(fill="x")
         bar = tk.Frame(self.frame, bg=bg)
         bar.pack(fill="x", pady=(4, 0))
@@ -135,6 +137,7 @@ class MapPanel:
         self.trail, self.pose, self.row, self.path = [], None, None, None
         self.log, self.map_name = None, None
         self.live, self.live_stamp, self.map_stamp, self.cells = None, None, None, None      # live.json 的內容、live_map.png
+        self.look, self.look_stamp, self.pan = None, None, None      # 這一站已經看到、還沒進地圖的（preview.png）；雲台左右
         self.dirty = True
 
     def _live_run(self):
@@ -194,8 +197,11 @@ class MapPanel:
             if t != self.live_stamp:
                 self.live = json.loads((self.run / "live.json").read_text(encoding="utf-8"))
                 self.live_stamp, self.dirty = t, True
-                self.pose, self.trail = self.live["pose"], [q[:2] for q in self.live["trail"]]
-                self.path = ([self.pose[:2]] if self.pose and self.live["path"] else []) + [q[:2] for q in self.live["path"]]
+                at = self.live["pose"]
+                self.trail = [q[:2] for q in self.live["trail"]]
+                self.path = ([at[:2]] if at and self.live["path"] else []) + [q[:2] for q in self.live["path"]]
+                if not running or not s.get("at"):
+                    self.pose = at
             t = (self.run / "live_map.png").stat().st_mtime_ns
             if t != self.map_stamp:
                 m = cv2.imread(str(self.run / "live_map.png"))[LIVE_CELL_PX // 2::LIVE_CELL_PX, LIVE_CELL_PX // 2::LIVE_CELL_PX]
@@ -206,6 +212,23 @@ class MapPanel:
                 self.cells, self.map_stamp, self.dirty = cells, t, True
         except (OSError, ValueError, TypeError):
             pass                           # 還沒寫，下次再讀
+        if running and s.get("at") and s["at"] != self.pose:         # 兩次定位之間：馬達指令和陀螺儀估的（live_view._move）
+            self.pose, self.dirty = s["at"], True
+        pan = self.gimbal.pan if running and self.gimbal is not None else None
+        if pan != self.pan:
+            self.pan, self.dirty = pan, True
+        look = (self.live or {}).get("look")
+        if not look:
+            if self.look is not None:
+                self.look, self.look_stamp, self.dirty = None, None, True
+        else:
+            try:
+                f = self.run / look["place"] / "preview.png"
+                t = (look["place"], f.stat().st_mtime_ns)
+                if t != self.look_stamp:
+                    self.look, self.look_stamp, self.dirty = cv2.imread(str(f), cv2.IMREAD_GRAYSCALE), t, True
+            except OSError:
+                self.look = None
         return running or self._live_run() is None
 
     def _poll(self):
@@ -255,12 +278,18 @@ class MapPanel:
         img = np.full((S, S, 3), 30, np.uint8)
         x0, y0 = self.px(0, self.ah)
         x1, y1 = self.px(self.aw, 0)
-        if self.cells is not None:
-            ny, nx = self.cells.shape[:2]
+        cells = self.cells
+        if self.look is not None:                  # 先淡淡畫上：地圖還不知道的地方
+            cells = np.full((*self.look.shape, 3), UNSEEN, np.uint8) if cells is None else cells.copy()
+            new = (cells == UNSEEN).all(2)
+            cells[new & (self.look == 1)] = LOOK_FREE
+            cells[new & (self.look == 2)] = LOOK_OCC
+        if cells is not None:
+            ny, nx = cells.shape[:2]
             a = self.px(-LIVE_MARGIN_M, ny * LIVE_CELL_M - LIVE_MARGIN_M)
             b = self.px(nx * LIVE_CELL_M - LIVE_MARGIN_M, -LIVE_MARGIN_M)
             to = np.array([[(b[0] - a[0]) / nx, 0, a[0]], [0, (b[1] - a[1]) / ny, a[1]]], float)
-            img = cv2.warpAffine(self.cells, to, (S, S), flags=cv2.INTER_NEAREST, borderValue=(30, 30, 30))
+            img = cv2.warpAffine(cells, to, (S, S), flags=cv2.INTER_NEAREST, borderValue=(30, 30, 30))
             img[:y0] = 30; img[y1 + 1:] = 30; img[:, :x0] = 30; img[:, x1 + 1:] = 30
         elif self.log is not None:
             nx, ny = self.log.shape
@@ -327,8 +356,18 @@ class MapPanel:
             cv2.circle(img, self.px(*self.live["goal"][:2]), 6, PLAN, 2, cv2.LINE_AA)
         if self.path:
             cv2.polylines(img, [np.array([self.px(q[0], q[1]) for q in self.path], np.int32)], False, PLAN, 2, cv2.LINE_AA)
-        if len(self.trail) > 1:
-            cv2.polylines(img, [np.array([self.px(*q) for q in self.trail], np.int32)], False, TRAIL, 2, cv2.LINE_AA)
+        trail = self.trail + ([self.pose[:2]] if self.pose and self.live is not None and self.running else [])
+        if len(trail) > 1:
+            cv2.polylines(img, [np.array([self.px(*q) for q in trail], np.int32)], False, TRAIL, 2, cv2.LINE_AA)
+        if self.pose and self.pan is not None:     # 雲台相機用來建圖的範圍
+            x, y, yaw = self.pose
+            g = (x + PIVOT_M * math.cos(yaw), y + PIVOT_M * math.sin(yaw))
+            edge = [yaw + math.radians(self.pan + d) for d in range(-VIEW_DEG, VIEW_DEG + 1, 5)]
+            fan = np.array([self.px(*g)] + [self.px(g[0] + VIEW_M * math.cos(a), g[1] + VIEW_M * math.sin(a)) for a in edge], np.int32)
+            shade = img.copy()
+            cv2.fillPoly(shade, [fan], FAN)
+            img = cv2.addWeighted(shade, 0.22, img, 0.78, 0)
+            cv2.polylines(img, [fan], True, FAN, 1, cv2.LINE_AA)
         if self.pose:
             x, y, yaw = self.pose
             c, s = math.cos(yaw), math.sin(yaw)

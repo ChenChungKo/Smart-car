@@ -117,7 +117,7 @@ def bev_mapper(loc, car_from_camera, body):
     return LiveMapper()
 # 這些程式不用相機，在跑也不必讓出相機
 NOT_CAR_PROGRAMS = {"gy95t_viewer.py", "open_car_imu.py", "battery_monitor.py", "gimbal_power_watch.py",
-                    "camera_panel.py", "map_panel.py", "live_view.py", "servo_view.py", "car_status_panel.py", "imu_live_two.py", "imu_regs.py"}
+                    "camera_panel.py", "map_panel.py", "live_view.py", "look_preview.py", "servo_view.py", "car_status_panel.py", "imu_live_two.py", "imu_regs.py"}
 RESUME_AFTER_S = 3.0
 
 
