@@ -171,6 +171,7 @@ class Reader(threading.Thread):
         self.gyro_heading = 0.0
         self.gyro_bias = [0.0, 0.0, 0.0]
         self._gt = None
+        self._rates = []                           # 這一批讀到的角速度，_advance 一次積分
         self._bias_buf = []
         self._bias_until = time.monotonic() + 2.5
 
@@ -199,10 +200,17 @@ class Reader(threading.Thread):
         na = math.sqrt(sum(v * v for v in a))
         if na < 1e-6:
             return
-        rate = sum((w[k] - self.gyro_bias[k]) * a[k] / na for k in range(3))   # 繞「上」逆時針為正 (度/秒)
+        self._rates.append(sum((w[k] - self.gyro_bias[k]) * a[k] / na for k in range(3)))   # 繞「上」逆時針為正 (度/秒)
+
+    def _advance(self):
+        """序列埠一次讀到一批（好幾筆）：整批的平均乘上經過的時間。以前整段時間只乘第一筆，車身晃動（雲台左右擺）時
+        航向會跑掉：2026-12-08 車子沒動（前後相機畫面移動 0.0 像素），擺一輪變了 3.5 度。"""
+        if not self._rates:
+            return
+        t = time.monotonic()
         if self._gt is not None:
-            self.gyro_heading = (self.gyro_heading - rate * min(t - self._gt, 0.1)) % 360
-        self._gt = t
+            self.gyro_heading = (self.gyro_heading - sum(self._rates) / len(self._rates) * min(t - self._gt, 0.5)) % 360
+        self._gt, self._rates = t, []
 
     def _send(self, b):
         try:
@@ -278,6 +286,7 @@ class Reader(threading.Thread):
             if chunk:
                 self.buf += chunk
                 self._parse()
+                self._advance()
 
     def write_reg(self, reg, val):
         """寫單一寄存器 (功能碼 0x06)。模組成功時會回傳相同的 5 位元組。"""
@@ -405,6 +414,13 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
 
     # 地圖區（tools/map_panel.py）和詳細資訊輪流放在按鈕下面：展開詳細資訊時地圖先收起來，免得視窗太高
     map_box = {"panel": None}
+    gimbal = None                                  # 雲台方向（只在車上的 Pi 有）：左右畫在航向圖，上下畫在 Pitch 圖
+    if camera is not None:
+        try:
+            from servo_view import Chip, Gimbal
+            gimbal = Gimbal(Chip())
+        except Exception as e:  # noqa: BLE001
+            print(f"不顯示雲台方向：{e}")
     INFO_CLOSED = "▸ 顯示詳細資訊（溫度、原始資料、安裝方向）"
 
     def toggle_info():
@@ -891,6 +907,12 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
                        font=("Consolas", 10, "bold"))
         cv.create_text(c, W - 16, text="Roll", fill="white", font=("Consolas", 10, "bold"))
 
+    def gimbal_text(cv, words, colour):
+        """儀表右下角：雲台的角度（相對車身）；沒電或讀不到時變紅。"""
+        name = gimbal.name()
+        cv.create_text(W - 6, W - 4, text=f"{name}\n{words}", fill=colour if name == "雲台" else "#ff6b6b", anchor="se",
+                       justify="right", font=("Consolas", max(8, int(10 * W / 260) + 1), "bold"))
+
     def draw_side(pitch):
         """側視圖：從車子右側看，車頭朝右。地面固定水平，車頭抬起 (pitch>0) 時小車逆時針轉、車頭往上，
         以著地那一側的輪子為支點 (車頭抬起時以後輪為支點)。右側刻度與橘色指針表示俯仰角度。"""
@@ -920,6 +942,11 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
                 pts += T(x, y)
             cv.create_polygon(pts, **kw)
 
+        if gimbal is not None and gimbal.tilt is not None:      # 雲台上下：扇形 = 雲台相機看得到的範圍，跟著車身傾斜
+            gx, gy = T(66, 64)
+            gr, up = 56 * k, math.degrees(th) + gimbal.tilt
+            cv.create_arc(gx - gr, gy - gr, gx + gr, gy + gr, start=up - gimbal.vfov / 2, extent=gimbal.vfov,
+                          fill="#a9d0fa" if gimbal.tilt_held else "#a4adb6", outline="")
         poly([(-88, 14), (88, 14), (90, 44), (62, 50), (40, 76), (-46, 76), (-66, 50), (-90, 46)],
              fill="#d8d8d8", outline="#555")
         poly([(-36, 52), (-6, 52), (-6, 70), (-32, 70)], fill="#9fb8d0", outline="")
@@ -929,7 +956,16 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
         for x in (-axle, axle):                    # 輪子
             wx, wy = T(x, 15)
             cv.create_oval(wx - 15 * k, wy - 15 * k, wx + 15 * k, wy + 15 * k, fill="#111", outline="#444", width=2)
-        cv.create_text(*T(52, 92), text="車頭", fill="white", font=("Consolas", 10, "bold"))
+        if gimbal is not None:
+            dark = "#0b2f75" if gimbal.tilt_held else "#555"
+            gx, gy = T(66, 64)
+            cv.create_line(*T(66, 48), gx, gy, fill="#333", width=3)
+            if gimbal.tilt is not None:
+                b = math.radians(math.degrees(th) + gimbal.tilt)
+                cv.create_line(gx, gy, gx + 42 * k * math.cos(b), gy - 42 * k * math.sin(b), fill=dark, width=3, arrow="last",
+                               arrowshape=(10, 12, 5))
+            cv.create_oval(gx - 5 * k, gy - 5 * k, gx + 5 * k, gy + 5 * k, fill=dark, outline="white")
+        cv.create_text(*(T(52, 92) if gimbal is None else T(54, -13)), text="車頭", fill="white", font=("Consolas", 10, "bold"))
 
         # 右側固定刻度與跟著車子轉的指針 (0 = 水平朝右)
         rr = R - 4
@@ -948,6 +984,8 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
         mask_circle(cv, c, R)
         cv.create_text(6, 6, text=f"P {pitch:+6.1f}°", fill="white", anchor="nw", font=("Consolas", 10, "bold"))
         cv.create_text(c, W - 16, text="Pitch", fill="white", font=("Consolas", 10, "bold"))
+        if gimbal is not None:
+            gimbal_text(cv, gimbal.tilt_words(), "#6aa9ff" if gimbal.tilt_held else "#9a9a9a")
 
     def draw_compass(heading):
         """航向圖（從上往下看）：刻度盤固定不動，上方 0° = 按「航向歸零」時車頭的方向（磁力計來源時 = 磁北）；
@@ -959,7 +997,7 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
         R = c - 12
         k = W / 260                                # 圖形以 260 像素設計，小螢幕等比例縮小
         cv.create_rectangle(0, 0, W, W, fill=BEZEL, outline="")
-        cv.create_oval(c - R, c - R, c + R, c + R, fill="#0b0b0b", outline="#555", width=2)
+        dial = cv.create_oval(c - R, c - R, c + R, c + R, fill="#0b0b0b", outline="#555", width=2)
 
         for b in range(0, 360, 5):                 # 固定刻度：每 30° 標度數
             a = math.radians(b)
@@ -971,6 +1009,14 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
                 rt = R - 26 * max(k, 0.7)
                 cv.create_text(c + rt * sa, c + rt * ca, text=str(b), fill="#ff8c1a" if b == 0 else "#bbb",
                                font=("Consolas", max(7, int(10 * k)), "bold"))
+
+        # 雲台左右：藍色扇形 = 雲台相機看得到的範圍，跟著車子轉；灰 = 已放鬆
+        if gimbal is not None and gimbal.pan is not None:
+            a = math.radians(heading)
+            gx, gy, gr = c + 30 * k * math.sin(a), c - 30 * k * math.cos(a), 60 * k
+            cone = cv.create_arc(gx - gr, gy - gr, gx + gr, gy + gr, start=90 - heading + gimbal.pan - gimbal.hfov / 2,
+                                 extent=gimbal.hfov, fill="#24496b" if gimbal.pan_held else "#333", outline="")
+            cv.tag_raise(cone, dial)               # 在刻度和數字下面
 
         # 車頭方向的指示線（從圓心到外圈）
         a = math.radians(heading)
@@ -1000,6 +1046,15 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
             poly([(hx - 5, -44), (hx + 5, -44), (hx + 5, -40), (hx - 5, -40)], fill="#ff3b3b", outline="")
         poly([(0, 66), (-10, 50), (10, 50)], fill="#ffd400", outline="#7a6500")           # 車頭箭頭
 
+        if gimbal is not None:
+            blue = "#6aa9ff" if gimbal.pan_held else "#9a9a9a"
+            if gimbal.pan is not None:
+                b = math.radians(heading - gimbal.pan)
+                cv.create_line(gx, gy, gx + 0.8 * gr * math.sin(b), gy - 0.8 * gr * math.cos(b), fill=blue, width=3, arrow="last",
+                               arrowshape=(10, 12, 5))
+                cv.create_oval(gx - 5, gy - 5, gx + 5, gy + 5, fill=blue, outline="#111")
+            gimbal_text(cv, gimbal.pan_words(), blue)
+
         # 數位讀數：航向，以及相對 0° 往左或往右轉了幾度
         rel = (heading + 180) % 360 - 180
         turn = "正前" if abs(rel) < 0.05 else (f"右 {rel:.1f}°" if rel > 0 else f"左 {-rel:.1f}°")
@@ -1010,7 +1065,7 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
     last = {"t": time.time(), "n": 0, "rate": 0.0}
     # 畫面只在有變化時才重畫：每次重畫都要合成整個畫面（GPU）並讓 VNC 重新傳送，2026-11-23 量到儀表每秒重畫 20 次
     # 讓 GPU 忙 90%。儀表：傾斜變 0.1° 以上、航向變 0.2° 以上才重畫；文字：每 0.2 秒、內容有變才更新。
-    shown = {"att": None, "text_t": 0.0}
+    shown = {"att": None, "gimbal": None, "text_t": 0.0}
     texts = {}
 
     def set_text(widget, text):
@@ -1025,6 +1080,14 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
         if now - last["t"] >= 1:
             last["rate"] = (n - last["n"]) / (now - last["t"])
             last["t"], last["n"] = now, n
+        if gimbal is not None:
+            gimbal.update()
+            look = (gimbal.name(), gimbal.pan, gimbal.pan_held, gimbal.tilt, gimbal.tilt_held)
+            if look != shown["gimbal"]:
+                shown["gimbal"] = look
+                _, p, y = shown["att"] or (0, 0, 0)
+                draw_side(p)
+                draw_compass(y)
         if d:
             roll, pitch, yaw = vehicle(d)
             att = shown["att"]
@@ -1114,6 +1177,9 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
                 col.pack(side="left", padx=(0, 12), pady=12, anchor="n")
                 cam_panel = CameraPanel(col, ch * 4 // 3, ch, bg, fg, cam_font, start=camera or None)
                 cam_panel.frame.pack(pady=(8, 0))
+                map_box["side"] = tk.Frame(col, bg=bg)           # 地圖的文字資訊放這裡，地圖就能大一點
+                map_box["side"].pack(fill="x", pady=(12, 0))
+                map_box["side_width"] = ch * 4 // 3
             else:
                 comp_box.pack_forget()
                 comp_box.pack(in_=top_row, side="left", padx=(8, 0))
@@ -1167,18 +1233,20 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
         print(f"不顯示電池與馬達：{e}")
 
     def place_map():
-        """地圖放在右欄按鈕下面：寬 = 按鈕那一排，高不超過左欄。沒有 PIL 等套件（例如別的電腦）就不放。"""
+        """地圖放在右欄按鈕下面：寬 = 按鈕那一排；高：文字資訊能放到相機下面時用到螢幕高，否則不超過左欄。沒有 PIL 等套件（例如別的電腦）就不放。"""
         try:
             from map_panel import MapPanel
         except Exception as e:  # noqa: BLE001
             print(f"不顯示地圖區：{e}")
             return
         root.update_idletasks()
-        size = min(btn_slot.winfo_reqwidth(),
-                   left.winfo_reqheight() - btn_slot.winfo_reqheight() - info_btn.winfo_reqheight() - 110, 620)
+        side = map_box.get("side")
+        high = left.winfo_reqheight() - 110 if side is None else root.winfo_screenheight() - 220
+        size = min(btn_slot.winfo_reqwidth(), high - btn_slot.winfo_reqheight() - info_btn.winfo_reqheight(), 620)
         if size < 200:
             return
-        map_box["panel"] = MapPanel(right, size, bg, fg, ("Consolas", 9 if small else 10))
+        map_box["panel"] = MapPanel(right, size, bg, fg, ("Consolas", 9 if small else 10), side,
+                                     ("Consolas", 13) if side is not None else None, map_box.get("side_width", 0))
         map_box["panel"].frame.pack(anchor="w", pady=(8, 0))
 
     def place_and_center():

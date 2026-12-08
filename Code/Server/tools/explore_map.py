@@ -1020,6 +1020,7 @@ def explore(opts) -> None:
     finally:
         if car is not None:
             car.stop()
+        live.put(why=live.state["why"].replace("；正在回起點", ""))
         live.close(end)
         if car is not None:
             car.close()

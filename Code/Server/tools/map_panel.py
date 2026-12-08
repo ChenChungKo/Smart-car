@@ -59,13 +59,14 @@ WALL_BLUE, WALL_GREY = (185, 120, 55), (105, 105, 105)   # 場地實際的牆：
 
 
 class MapPanel:
-    def __init__(self, parent, size: int, bg: str, fg: str, font):
-        self.size = size
+    def __init__(self, parent, size: int, bg: str, fg: str, font, side=None, side_font=None, side_width: int = 0):
+        """side：放「正在做什麼、位置」的框（相機下面）；沒有就放在地圖下面。"""
+        self.size, self.side = size, side
         self.frame = tk.Frame(parent, bg=bg)
         self.view = tk.Label(self.frame, bg="#111", bd=0)
         self.view.pack()
-        self.status = tk.Label(self.frame, text="", fg="#9a9a9a", bg=bg, font=font, anchor="w", justify="left",
-                               wraplength=size)
+        self.status = tk.Label(side or self.frame, text="", fg=fg if side else "#9a9a9a", bg=bg, font=side_font or font,
+                               anchor="w", justify="left", wraplength=side_width or size)
         self.status.pack(fill="x")
         tk.Label(self.frame, text="橘線 = 走過的軌跡　綠線 = 規劃路線　紅 = 有東西　綠底 = 看過是空的　深灰 = 還沒看過　藍 = 坡道",
                  fg="#777", bg=bg, font=font, anchor="w", justify="left", wraplength=size).pack(fill="x")
@@ -359,7 +360,7 @@ class MapPanel:
     def _status_text(self) -> str:
         if self.live is not None:
             v = self.live
-            txt = ("" if self.running else "（已結束）") + v["doing"] + (f"　{v['why']}" if v["why"] else "")
+            txt = ("" if self.running else "（已結束）") + v["doing"] + (("\n" if self.side else "　") + v["why"] if v["why"] else "")
             if self.pose:
                 txt += f"\nx {self.pose[0] * 100:.0f} cm  y {self.pose[1] * 100:.0f} cm  航向 {math.degrees(self.pose[2]):+.0f}°"
             return txt
