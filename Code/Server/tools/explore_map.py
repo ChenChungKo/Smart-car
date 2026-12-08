@@ -557,8 +557,15 @@ def replay(layout: str, sweep: str = "full") -> None:
 
 # ---------------------------------------------------------------- on the car
 
-SPEED_AT_V = (7.1, 1.064, 0.167)      # V, speed / car_nav.json's there, more per V: 84 drives of 24 cm and more on 2026-12-07, 7.0-8.0 V,
-SPEED_LIMITS = (0.95, 1.25)           # each within 6% (1 sigma) of it
+# A timed drive: length = forward_mps * scale * time - START_LOSS_M. Fitted to the 198 drives the tags measured on 2026-12-06..08
+# (24 runs, 7.0-8.0 V). On the runs left out of the fit, with Car.learn: 2.0 cm rms, 1 drive of 198 over 5 cm long; before
+# (no start loss, half of every drive's error taken as speed: a short one slowed it, the next ran 5-8 cm long): 3.1 cm, 19.
+SPEED_AT_V = (7.4, 1.148, 0.145)      # V, scale there, more per V
+SPEED_LIMITS = (0.95, 1.25)
+START_LOSS_M = 0.012                  # driving only: the strafe's speed was measured without
+SPEED_SD = 0.06                       # 1 sigma of the scale from the voltage
+SPEED_DRIFT = 0.01                    # ... more of it per drive
+DRIVE_NOISE_M = 0.025                 # 1 sigma of one drive's length, whatever its length
 
 
 def speed_scale(volts: float | None) -> float:
@@ -586,6 +593,7 @@ class Car:
         self.coast = math.radians(2.0)
         from safe_surround_cruise import read_battery_voltage
         volts = read_battery_voltage()
+        self.scale_var = SPEED_SD ** 2
         self.scale = speed_scale(volts)      # driving speed / car_nav.json's; then learned from the tags after every drive
         print(f"battery {volts} V: speed x{self.scale:.2f} to begin with", flush=True)
         self.track: RampTrack | None = None
@@ -659,9 +667,11 @@ class Car:
                          "right": (np.array([side, -side, -side, side], float), self.strafe)}[way]
         face = {"forward": half[0] - SONIC_PIVOT_M - SONIC_ARM_M, "left": half[1] - SONIC_ARM_M,
                 "right": half[1] - SONIC_ARM_M}.get(way)          # from the ultrasonic's face to the body's side it looks out of
+        loss = START_LOSS_M if way in ("forward", "back") else 0.0
         rig = self.rig
         zero = self.gyro.peek()
         self.track = RampTrack(speed, -1.0 if way == "back" else 1.0)
+        self.track.x = -loss
         first = self.imu.latest()
         roll0, last = (float(first.rpy_deg[0]), first.t) if first is not None else (None, None)
         # a slope met: only from the floor (standing on a ramp already, the drive is the way off it)
@@ -672,7 +682,7 @@ class Car:
         self.send(wheels)
         while True:
             t = time.monotonic() - t0
-            done = speed * t
+            done = max(speed * t - loss, 0.0)
             if done >= d:
                 break
             g = self.gyro.peek()
@@ -712,7 +722,7 @@ class Car:
         g = self.gyro.peek()
         if g is not None:
             turned = g - zero
-        return min(speed * t, d), turned, why
+        return min(max(speed * t - loss, 0.0), d), turned, why
 
     def back_to_floor(self, limit: float) -> tuple[float, float]:
         """Straight back (the heading held) until the IMU has the car level again (ramp_track LEVEL_DEG for LEVEL_S) or
@@ -721,10 +731,11 @@ class Car:
         from route_common import HOLD_FULL_DEG, HOLD_MAX
         speed = self.vf * self.scale
         track = RampTrack(speed, -1.0)
+        track.x = -START_LOSS_M
         zero = self.gyro.peek()
         t0, last, level_since, turned = time.monotonic(), None, None, 0.0
         self.send(-self.fwd)
-        while track.x < limit and time.monotonic() - t0 < limit / speed + 0.2:
+        while track.x < limit and time.monotonic() - t0 < (limit + START_LOSS_M) / speed + 0.2:
             t = time.monotonic() - t0
             g, sample = self.gyro.peek(), self.imu.latest()
             if g is None or sample is None:
@@ -744,16 +755,21 @@ class Car:
         g = self.gyro.peek()
         if g is not None:
             turned = g - zero
-        return track.x, turned
+        return max(track.x, 0.0), turned
 
     def learn(self, asked: float, measured: float) -> str:
-        """A drive believed `asked` m long that the tags measured as `measured` m along its heading."""
+        """A drive believed `asked` m long that the tags measured as `measured` m along its heading: the scale, weighted by how
+        sure it is already and by the drive's length (a Kalman filter of one number)."""
         if asked < 0.10:
             return ""
         ratio = measured / asked
         if not 0.6 < ratio < 1.6:
             return f"(ratio {ratio:.2f} not believed)"
-        self.scale = min(max(self.scale * (0.5 + 0.5 * ratio), 0.7), 1.5)
+        per = (asked + START_LOSS_M) / self.scale          # forward_mps * the time it drove: m per 1.0 of scale
+        self.scale_var += SPEED_DRIFT ** 2
+        gain = self.scale_var * per / (per * per * self.scale_var + DRIVE_NOISE_M ** 2)
+        self.scale = min(max(self.scale + gain * (measured - asked), 0.7), 1.5)
+        self.scale_var *= 1.0 - gain * per
         return f"measured {measured * 100:.1f} cm of {asked * 100:.1f}: speed now x{self.scale:.2f}"
 
     def attitude(self, seconds: float = 0.5) -> dict | None:

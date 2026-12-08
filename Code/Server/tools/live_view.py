@@ -30,6 +30,8 @@ PERIOD_S = 0.5
 SHARED = Path("/dev/shm/car_live.json")
 SHARED_S = 0.1
 COAST_S = 0.5             # after the wheels have stopped the car may still turn a little
+UP_SPEED, DOWN_SPEED = 0.69, 0.98      # up and down the ramp / on the floor: 9 drives over it (2026-12-07, 08), the end within 5 cm
+SLOPE_DEG = 5.0                        # (until then the car was drawn 20 cm too far, half outside the arena)
 RAMP_BGR = (200, 120, 0)
 
 
@@ -158,11 +160,21 @@ class Live:
             side = (-1.0, 1.0, 1.0, -1.0)
             fwd = [float(v) for v in car.fwd]
             ahead = car.vf * car.scale * sum(a * b for a, b in zip(before[1], fwd)) / sum(b * b for b in fwd)
+            sample = car.imu.latest()
+            climb = math.copysign(float(sample.rpy_deg[1]), ahead * float(sample.rpy_deg[1])) if sample is not None else 0.0      # > 0: uphill
+            if abs(climb) > SLOPE_DEG:
+                ahead *= (UP_SPEED if climb > 0 else DOWN_SPEED) * math.cos(math.radians(climb))
             left = car.strafe * sum(a * b for a, b in zip(before[1], side)) / 4.0 / float(car.motion.get("strafe_pwm", 1200))
             x, y, yaw = (float(v) for v in self.at)
-            turned, dt = math.radians(deg - before[2]), t - before[0]
+            turned, dt = math.radians(deg - before[2] - car.gyro.bias_dps * (t - before[0])), t - before[0]
             a = yaw + turned / 2.0
-            self.at = (x + (ahead * math.cos(a) - left * math.sin(a)) * dt, y + (ahead * math.sin(a) + left * math.cos(a)) * dt, yaw + turned)
+            at = [x + (ahead * math.cos(a) - left * math.sin(a)) * dt, y + (ahead * math.sin(a) + left * math.cos(a)) * dt]
+            yaw += turned
+            if self.rig is not None:                 # the walls are solid: the body stays inside them
+                (w, h), (c, s) = self.rig.car.get("body_m", (0.275, 0.17)), (abs(math.cos(yaw)), abs(math.sin(yaw)))
+                for k, reach in enumerate(((w * c + h * s) / 2.0, (w * s + h * c) / 2.0)):
+                    at[k] = min(max(at[k], reach), float(self.rig.arena["arena_size_m"][k]) - reach)
+            self.at = (at[0], at[1], yaw)
 
     def map(self, mapper, occ=None) -> None:
         import cv2
@@ -189,7 +201,7 @@ class Live:
                 # as the module sends it: what the IMU window makes its gauges from
                 out["imu"] = dict(acc=[round(v * 2048) for v in i.acc_g], gyr=[round(v * 16.4) for v in i.gyro_dps], mag=[round(v * 1000) for v in i.mag_gauss],
                                   roll=i.rpy_deg[0], pitch=i.rpy_deg[1], yaw=i.rpy_deg[2], temp=i.temperature_c, level=i.mag_level)
-                out["turned"] = self.car.imu.yaw_integral()
+                out["turned"], out["bias"] = self.car.imu.yaw_integral(), self.car.gyro.bias_dps
             try:
                 self._move()
                 out["at"] = self.at

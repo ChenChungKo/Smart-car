@@ -174,12 +174,36 @@ class Reader(threading.Thread):
         self._rates = []                           # 這一批讀到的角速度，_advance 一次積分
         self._bias_buf = []
         self._bias_until = time.monotonic() + 2.5
+        self._recent = []                          # 最近 STILL_S 秒的 (時間, 角速度)：靜止時自動重量零點
+        self._still, self._zeroed = False, 0       # 現在是否靜止；零點平均了幾筆
+        self._anchor = None                        # 跑車程式有定位時：畫面航向 ＋ 地圖航向（固定值）
 
     def start_bias(self, seconds=2.0):
         """重新量陀螺儀零點：接下來 seconds 秒請保持靜止。"""
         with self.lock:
             self._bias_buf = []
             self._bias_until = time.monotonic() + seconds
+
+    STILL_S, STILL_SD, STILL_MAX, STILL_N = 2.0, 0.12, 0.5, 1000    # 秒；度/秒：雜訊約 0.04、零點約 0.06，手轉車子遠大於這些
+
+    def _stand_still(self, t, w):
+        """靜止時零點就是平均值（慢慢平均，一次 2 秒的不夠準）；航向照樣積分：靜止時停住會丟掉雲台擺動的一部分。開視窗時量的那一次可能量不到（車子還在動、跑車程式馬上開始），零點也會隨溫度變。"""
+        self._recent.append((t, w))
+        while t - self._recent[0][0] > self.STILL_S:
+            self._recent.pop(0)
+        if any(abs(w[k] - self.gyro_bias[k]) > self.STILL_MAX for k in range(3)):
+            self._still = False
+            return
+        n = len(self._recent)
+        if n < 40 or t - self._recent[0][0] < 0.9 * self.STILL_S:
+            self._still = False
+            return
+        mean = [sum(v[k] for _t, v in self._recent) / n for k in range(3)]
+        sd = [math.sqrt(sum((v[k] - mean[k]) ** 2 for _t, v in self._recent) / n) for k in range(3)]
+        self._still = max(sd) < self.STILL_SD and max(abs(m) for m in mean) < self.STILL_MAX
+        if self._still:
+            self._zeroed = min(self._zeroed + 1, self.STILL_N)
+            self.gyro_bias = [b + (m - b) / self._zeroed for b, m in zip(self.gyro_bias, mean)]
 
     def _integrate(self, d):
         if d.get("gyr") is None or d.get("acc") is None:
@@ -195,7 +219,9 @@ class Reader(threading.Thread):
             n = len(self._bias_buf)
             if n >= 20:
                 self.gyro_bias = [sum(v[k] for v in self._bias_buf) / n for k in range(3)]
+                self._zeroed = n
             self._bias_buf = None
+        self._stand_still(t, w)
         a = d["acc"]
         na = math.sqrt(sum(v * v for v in a))
         if na < 1e-6:
@@ -235,7 +261,8 @@ class Reader(threading.Thread):
         return self._found
 
     def _from_program(self):
-        """跑車程式讀到的 IMU（tools/live_view.py 每 0.1 秒寫一次，在記憶體裡）。"""
+        """跑車程式讀到的 IMU（tools/live_view.py 每 0.1 秒寫一次，在記憶體裡）。程式知道自己在地圖上的方向（標籤、牆）以後，
+        航向跟著它走，不會累積漂移；之前用陀螺儀，扣掉程式自己量的零點。2026-12-08 繞 3 圈歪了 15 度：視窗的零點沒量到。"""
         import json
         try:
             with open("/dev/shm/car_live.json", encoding="utf-8") as f:
@@ -246,7 +273,14 @@ class Reader(threading.Thread):
             return
         deg, t = s["turned"]
         with self.lock:
-            if self._turned is not None and 0.0 < t - self._turned[1] < 2.0:
+            if s.get("bias") is not None:
+                self.gyro_bias[2], self._zeroed = s["bias"], 100
+            if s.get("at"):
+                yaw = math.degrees(s["at"][2])
+                if self._anchor is None:
+                    self._anchor = self.gyro_heading + yaw
+                self.gyro_heading = (self._anchor - yaw) % 360
+            elif self._turned is not None and 0.0 < t - self._turned[1] < 2.0:
                 self.gyro_heading = (self.gyro_heading - (deg - self._turned[0] - self.gyro_bias[2] * (t - self._turned[1]))) % 360
             if self._turned is None or t != self._turned[1]:
                 self._turned = (deg, t)
@@ -257,7 +291,7 @@ class Reader(threading.Thread):
         while self.running:
             other = self._car_program()
             if other and not self.program:                # 讓出序列埠
-                self.program, self._turned = other, None
+                self.program, self._turned, self._anchor = other, None, None
                 self.ser.close()
             if self.program:
                 if other:
@@ -270,7 +304,8 @@ class Reader(threading.Thread):
                     time.sleep(1.0)
                     continue
                 self.buf.clear()
-                self.program, self._gt = "", None
+                self.program, self._gt, self._still = "", None, False
+                self._recent.clear()
             now = time.time()
             if self.cfg is None and self.frames and now - self._last_req > 0.5:
                 self._last_req = now
