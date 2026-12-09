@@ -5,6 +5,11 @@
     python3 tools/imu_test.py still 60       # the same for 60 s (shows the drift of the gyro bias)
     python3 tools/imu_test.py tilt           # nothing moves: you tilt the car (a wheel on a block); Enter = one reading
     python3 tools/imu_test.py spin           # the car TURNS in place: is the magnetometer a compass here?
+    python3 tools/imu_test.py spin auto      # the same, the module's magnetic auto-calibration on (0x06 = 0x7A)
+    python3 tools/imu_test.py spin raw       # the same, auto-calibration off, calibration not loaded (0x06 = 0x74)
+    python3 tools/imu_test.py spin raw rightfirst   # the right lap first, then the left lap
+    python3 tools/imu_test.py spin saved     # the module's own stored calibration (method 3), auto-calibration off (0x73)
+                                             # (the mode is written before, not saved, and read back after the run)
     python3 tools/imu_motion_check.py        # the car drives: the distance from the accelerometer (its own tool)
 
 still  The car stands still on the floor. Per axis the mean and the noise; |acc| must be 1.000 g (the accelerometer's
@@ -198,10 +203,46 @@ def fit_ellipse(x: np.ndarray, y: np.ndarray) -> tuple[float, float, float, floa
     return float(cx), float(cy), float(math.sqrt(k / a)), float(math.sqrt(k / b))
 
 
-def spin() -> None:
+MAG_MODES = {"auto": 0x7A, "raw": 0x74, "saved": 0x73}   # register 0x06: factory (auto-cal on) / raw / the stored calibration (method 3), auto-cal off
+IMU_PORT = "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0"
+
+
+def imu_config(write: int | None = None) -> int | None:
+    """Register 0x06 of the module (and write it first when asked, not saved); None when it does not answer."""
+    import serial
+    from imu_regs import DEFAULT_STREAM, frame, read_regs, write_reg
+    with serial.Serial(IMU_PORT, 115200, timeout=0.05) as port:
+        if write is not None and not write_reg(port, 0x06, write):
+            print(f"the IMU did not take 0x06 = 0x{write:02X}")
+        regs = read_regs(port, 0x06, 1)
+        port.write(frame(*DEFAULT_STREAM))
+        time.sleep(0.2)
+    return regs[0] if regs else None
+
+
+def heading_errors(mag, gyro, cx=0.0, cy=0.0, rx=1.0, ry=1.0):
+    """Compass heading (from the field in the car's plane, centre/radii removed) minus the gyro's, both from stop 0."""
+    ang = np.degrees(np.arctan2((mag[:, 1] - cy) / ry, (mag[:, 0] - cx) / rx))
+    head = np.array([wrap_deg(-(p - ang[0])) for p in ang])
+    return np.array([wrap_deg(h - g) for h, g in zip(head, gyro - gyro[0])])
+
+
+def rms(e) -> float:
+    return math.sqrt(float(np.mean(np.asarray(e) ** 2)))
+
+
+def spin(mode: str | None = None, cfg: int | None = None, right_first: bool = False) -> dict | None:
+    """The spin test; `mode` (auto/raw) or `cfg` (any value of register 0x06) is written first. The summary, or None."""
     from calibrate_motion import wall_cm
     from route_follow import Abort, RouteFollower, parse_args
 
+    wanted = MAG_MODES[mode] if mode is not None else cfg
+    if wanted is not None:
+        got = imu_config(wanted)
+        print(f"IMU register 0x06 = {'none' if got is None else f'0x{got:02X}'} (wanted 0x{wanted:02X})", flush=True)
+        if got != wanted:
+            print("ABORT: the IMU is not in that mode (nothing has moved)")
+            return None
     car = RouteFollower(parse_args(["--arm", "--no-window", "--debug-dir", "route_follow_debug/calibrate"]))
     rec = None
     stops: list[tuple[float, float]] = []      # still windows
@@ -228,7 +269,8 @@ def spin() -> None:
             stops.append((t0, time.monotonic()))
 
         still_window()
-        for kind, sign in (("left", 1.0), ("right", -1.0)):
+        laps = (("right", -1.0), ("left", 1.0)) if right_first else (("left", 1.0), ("right", -1.0))
+        for kind, sign in laps:
             for _ in range(8):
                 rec.mark(kind)
                 car.move(kind, math.degrees(step) / car.turn_rate(kind), turn_rad=sign * step)
@@ -295,7 +337,62 @@ def spin() -> None:
         summary.update(net_gyro=net_gyro, net_tags=net_tags)
     else:
         print("; no tag fix before or after, so no check against the tags")
-    rec.save(f"spin_{time.strftime('%Y%m%d-%H%M%S')}", summary)
+
+    # ---- comparison of the methods (stops 0-8 = lap 1, 8-16 = lap 2) ----
+    gaps = np.diff(t)
+    print(f"\nIMU frames: longest gap {gaps.max() * 1000:.0f} ms"
+          + ("   <-- the IMU dropped out: its settings may have gone back to the saved ones" if gaps.max() > 0.5 else ""))
+    summary.update(longest_gap_ms=float(gaps.max() * 1000), gyro_bias_dps=float(bias),
+                   still_gyro_z=[float(at(w, GZ)) for w in stops], still_t=[float(w[0] - t[0]) for w in stops],
+                   tags_before=before is not None, tags_after=after is not None)
+    if wanted is not None:
+        after_cfg = imu_config()
+        print(f"register 0x06 after the run: {'none' if after_cfg is None else f'0x{after_cfg:02X}'}"
+              + ("" if after_cfg == wanted else "   <-- NOT the mode of the test"))
+        summary.update(mode=mode, cfg=wanted, cfg_after=after_cfg, right_first=right_first)
+    levels = [int(at(w, LEVEL)) for w in stops]
+    print(f"module level at the stops (100 = best): {levels[0]} ... {levels[-1]} (min {min(levels)}, max {max(levels)})")
+    left, right = slice(0, 9), slice(8, 17)
+    if len(stops) >= 17:
+        rows = []
+        e = heading_errors(still_mag, still_gyro)                                   # the field as the module gives it
+        rows.append(("as delivered (no fit of ours)", rms(e[left]), rms(e[right]), float(np.max(np.abs(e)))))
+        fx, fy, frx, fry = fit_ellipse(still_mag[left, 0], still_mag[left, 1])         # fitted on lap 1 only
+        e = heading_errors(still_mag, still_gyro, fx, fy, frx, fry)
+        rows.append(("our fit, lap 1 -> lap 2", rms(e[left]), rms(e[right]), float(np.max(np.abs(e[right])))))
+        yaw = np.array([at(w, YAW) for w in stops])
+        dyaw = np.array([wrap_deg(y - yaw[0]) for y in yaw])
+        g = still_gyro - still_gyro[0]
+        sign = 1.0 if rms([wrap_deg(d - x) for d, x in zip(dyaw, g)]) <= rms([wrap_deg(-d - x) for d, x in zip(dyaw, g)]) else -1.0
+        e = np.array([wrap_deg(sign * d - x) for d, x in zip(dyaw, g)])
+        rows.append((f"module's own yaw (sign {sign:+.0f})", rms(e[left]), rms(e[right]), float(np.max(np.abs(e)))))
+        import mag_calibrate
+        cal = mag_calibrate.load()
+        if cal is not None:
+            # the 3D calibration made beforehand (tools/mag_calibrate.py): fitted on none of this spin's data
+            still_acc = np.array([[at(w, AX), at(w, AY), at(w, AZ)] for w in stops])
+            ang = mag_calibrate.heading_deg(still_mag, still_acc, cal)
+            head = np.array([wrap_deg(-(p - ang[0])) for p in ang])
+            e = np.array([wrap_deg(h - x) for h, x in zip(head, g)])
+            rows.append((f"3D calibration (mag_cal.json {cal['made']})", rms(e[left]), rms(e[right]),
+                         float(np.max(np.abs(e)))))
+            if moving.sum() > 20:
+                mm = a[moving]
+                ang_m = mag_calibrate.heading_deg(mm[:, MX:MZ + 1], mm[:, AX:AZ + 1], cal)
+                head_m = -(ang_m - ang[0])
+                em = np.array([wrap_deg(h - x) for h, x in zip(head_m, gyro_head[moving] - still_gyro[0])])
+                print(f"3D calibration while turning (motors on): rms {rms(em):.1f} deg, worst {float(np.max(np.abs(em))):.1f}")
+                summary["moving_3d"] = dict(rms=rms(em), worst=float(np.max(np.abs(em))))
+        print("\n heading - gyro at the stops (deg)      rms lap 1      rms lap 2       worst")
+        for name, l, r, w in rows:
+            print(f"  {name:34s} {l:8.1f}       {r:8.1f}      {w:6.1f}")
+        print("  (our fit is scored on the right lap, which it never saw)")
+        summary["compare"] = [dict(method=n, rms_left=l, rms_right=r, worst=w) for n, l, r, w in rows]
+        summary["levels"] = levels
+    label = (mode + "_" if mode is not None else f"cfg{wanted:02X}_" if wanted is not None else "") \
+        + ("rightfirst_" if right_first else "")
+    rec.save(f"spin_{label}{time.strftime('%Y%m%d-%H%M%S')}", summary)
+    return summary
 
 
 def main() -> None:
@@ -305,7 +402,10 @@ def main() -> None:
     elif test == "tilt":
         tilt()
     elif test == "spin":
-        spin()
+        mode = sys.argv[2] if len(sys.argv) > 2 else None
+        if mode is not None and mode not in MAG_MODES:
+            sys.exit(f"spin [auto|raw|saved] [rightfirst], not {mode}")
+        spin(mode, right_first="rightfirst" in sys.argv[3:])
     else:
         print(__doc__)
 

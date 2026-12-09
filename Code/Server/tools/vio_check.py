@@ -112,7 +112,7 @@ def run(log: dict, mode: str, latency: float = LATENCY_S):
     events.sort(key=lambda e: (e[0], e[1]))
     f = VioFilter(*first)
     bias = math.radians(log["gyro_bias_dps"])
-    out, stop_i, last = [], 1, stops[0]["t1"]
+    out, stop_i, last, rate = [], 1, stops[0]["t1"], 0.0
     active = lambda t: next((m for m in moves if m["t0"] <= t <= m["t0"] + m["elapsed"]), None)
     for t, kind, value in events:
         if t <= stops[0]["t1"]:
@@ -133,7 +133,7 @@ def run(log: dict, mode: str, latency: float = LATENCY_S):
                 rate = math.radians(value) - bias
             f.predict(dt, vx, vy, rate)
         else:
-            f.predict(dt, vx, vy, 0.0)
+            f.predict(dt, vx, vy, rate)      # a picture between two gyro frames: the car still turns at the last rate
             f.update_tags(value["x"], value["y"], value["yaw"], value["tags"], value["nearest"], math.hypot(vx, vy))
     while stop_i < len(stops):
         out.append((float(f.x[0]), float(f.x[1]), float(f.x[2])))

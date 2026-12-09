@@ -69,12 +69,25 @@ class Space:
                         best = (a * a + b * b, i + a, j + b, kk)
         return None if best is None else best[1:]
 
+    def unseen_under(self, x: float, y: float, yaw: float, half_l: float, half_w: float):
+        """World points of the floor not seen yet under the body at this pose (the body as seen_ok counts it)."""
+        k = heading_index(yaw)
+        if self.seen_ok[k][int(round(x / RES_M)), int(round(y / RES_M))]:
+            return np.zeros((0, 2))
+        ker = body_kernel(half_l + 0.01, half_w + 0.01, k * STEP)
+        r = ker.shape[0] // 2
+        cells = np.argwhere(ker) - r + [int(round(x / RES_M)), int(round(y / RES_M))]
+        cells = cells[(cells[:, 0] >= 0) & (cells[:, 1] >= 0) & (cells[:, 0] < self.nx) & (cells[:, 1] < self.ny)]
+        return cells[self.unseen[cells[:, 0], cells[:, 1]]] * RES_M
+
     def path_ok(self, path: list, start: int = 0) -> bool:
         return all(self.free(int(round(x / RES_M)), int(round(y / RES_M)), heading_index(yaw)) for x, y, yaw in path[start:])
 
 
-def plan(space: Space, start, goal_xy, goal_yaw=None):
-    """([(x, y, yaw), ...] or None, info) from the pose `start` to the point, with the heading goal_yaw if given."""
+def plan(space: Space, start, goal_xy, goal_yaw=None, tol_m: float = 0.0, need_seen: bool = True, arrived=None):
+    """([(x, y, yaw), ...] or None, info) from the pose `start` to within tol_m of the point, with the heading goal_yaw if
+    given. need_seen=False: as if all floor not seen yet were seen free (where it would go if it knew more).
+    arrived(x, y, yaw) -> bool: instead of the goal point, the nearest pose for which this is true."""
     t0 = time.monotonic()
     k0 = heading_index(start[2])
     i0, j0 = int(round(start[0] / RES_M)), int(round(start[1] / RES_M))
@@ -86,11 +99,16 @@ def plan(space: Space, start, goal_xy, goal_yaw=None):
         i0, j0, info["moved_start"] = near[0], near[1], True
     gi, gj = int(round(goal_xy[0] / RES_M)), int(round(goal_xy[1] / RES_M))
     gk = None if goal_yaw is None else heading_index(goal_yaw)
+    tol = max(tol_m / RES_M, 0.5)
+    seen_ok = space.seen_ok if need_seen else [np.ones_like(space.unseen)] * HEADINGS
+    ex, ey = goal_xy[0] / RES_M, goal_xy[1] / RES_M
 
     def h(i, j, k):
+        if arrived is not None:
+            return 0.0
         dx, dy = abs(i - gi), abs(j - gj)
         turn = 0 if gk is None else min((k - gk) % HEADINGS, (gk - k) % HEADINGS)
-        return dx + dy + (math.sqrt(2.0) - 2.0) * min(dx, dy) + TURN_COST * turn
+        return max(0.0, dx + dy + (math.sqrt(2.0) - 2.0) * min(dx, dy) - tol) + TURN_COST * turn
 
     s = (i0, j0, k0)
     openq, cost, came = [(h(*s), 0.0, s)], {s: 0.0}, {}
@@ -99,7 +117,8 @@ def plan(space: Space, start, goal_xy, goal_yaw=None):
         if g > cost.get(cur, math.inf):
             continue
         i, j, k = cur
-        if i == gi and j == gj and (gk is None or k == gk):
+        if (arrived(i * RES_M, j * RES_M, heading_yaw(k)) if arrived is not None
+                else (i - ex) ** 2 + (j - ey) ** 2 <= tol ** 2 and (gk is None or k == gk)):
             chain = [cur]
             while cur in came:
                 cur = came[cur]
@@ -112,13 +131,13 @@ def plan(space: Space, start, goal_xy, goal_yaw=None):
             return None, dict(info, why="planning took too long")
         for dk in (-1, 1):
             n = (i, j, (k + dk) % HEADINGS)
-            if space.free(*n) and space.seen_ok[n[2]][i, j] and g + TURN_COST < cost.get(n, math.inf):
+            if space.free(*n) and seen_ok[n[2]][i, j] and g + TURN_COST < cost.get(n, math.inf):
                 cost[n], came[n] = g + TURN_COST, cur
                 heapq.heappush(openq, (g + TURN_COST + h(*n), g + TURN_COST, n))
         for m, (di, dj) in enumerate(MOVES):
             off = min((m - k) % HEADINGS, (k - m) % HEADINGS)
             n = (i + di, j + dj, k)
-            if not space.free(*n) or (off > 0 and not space.seen_ok[k][n[0], n[1]]):
+            if not space.free(*n) or (off > 0 and not seen_ok[k][n[0], n[1]]):
                 continue
             if (di and dj and (not space.free(i + di, j, k) or not space.free(i, j + dj, k))):
                 continue

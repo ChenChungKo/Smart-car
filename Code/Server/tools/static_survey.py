@@ -3,6 +3,7 @@
 
     python3 tools/static_survey.py [label]          # asks for each pose; q to finish
     python3 tools/static_survey.py test --pose 50 23 0   # one capture, no questions
+    python3 tools/static_survey.py cal3 --no-sonic       # cameras only (the gimbal does not turn)
 
 Put the car by hand on a spot, measure the CENTRE of the car (x from the left wall, y from the bottom wall, cm; the
 inner wall faces) and the heading. Keep the heading at 0, 90, 180 or -90 by squaring the car to a wall: the distance
@@ -221,6 +222,9 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("label", nargs="?", default=time.strftime("%Y%m%d-%H%M"))
     ap.add_argument("--pose", nargs=3, type=float, metavar=("X_CM", "Y_CM", "YAW_DEG"))
+    ap.add_argument("--no-sonic", action="store_true",
+                    help="cameras only: no ultrasonic sweep, so the gimbal never turns while the 3 USB cameras stream "
+                         "(that drops the whole USB bus, memory 2026-11-09); enough for solve_mounts.py")
     args = ap.parse_args()
     arena, car = load_json(MAP_PATH), load_json(CAR_PATH)
     hardware = load_json(SERVER / "camera_hardware.json")
@@ -230,6 +234,8 @@ def main() -> None:
     servo = sensors = None
     hardware_ok = False
     try:
+        if args.no_sonic:
+            raise RuntimeError("--no-sonic")
         from safe_surround_cruise import SafetySensors
         from servo import Servo
         servo = Servo()

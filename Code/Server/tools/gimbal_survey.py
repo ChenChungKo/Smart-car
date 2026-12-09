@@ -166,7 +166,9 @@ def auto(label: str, arm: bool, tour: bool = False) -> None:
     print(f"saved under {root}\nnext: python3 tools/solve_gimbal.py {label}")
 
 
-def walls(label: str) -> None:
+def walls(label: str, at_pose=None, at_middle=None, next_step: str = "solve_gimbal.py {label}") -> None:
+    """The --walls survey. `at_pose(car, point, folder, obs)` records at each pose (default: the gimbal sweep);
+    `at_middle(car, point, folder, obs)`, if given, also records in the middle once each heading is set from the tags."""
     import math
     import threading
 
@@ -189,8 +191,9 @@ def walls(label: str) -> None:
         car.start()
         W, H = (float(v) for v in car.arena["arena_size_m"])
         tags, sonar = TagLogger(car), Sonar(car.sensors)
-        feed = GimbalFeed().start()
-        feed.wait_ready()
+        if at_pose is None:
+            feed = GimbalFeed().start()
+            feed.wait_ready()
         wheels = Wheels(car, threading.Lock())
         imu, gyro = car.gyro.imu, car.gyro
         ref = dict(yaw=0.0, deg=0.0, t=0.0)
@@ -271,6 +274,11 @@ def walls(label: str) -> None:
             print(f"heading set {k + 1}: in the middle x={pose[0] * 100:.1f} y={pose[1] * 100:.1f} heading {math.degrees(pose[2]):+.1f} (tags); holding it by the gyro", flush=True)
             point(0.0)
             time.sleep(0.6)
+            if at_middle is not None:
+                n += 1
+                obs = dict(pose_cm_deg=[pose[0] * 100, pose[1] * 100, math.degrees(pose[2])],
+                           pose_from="front and rear cameras' tags in the middle", time=time.strftime("%Y-%m-%d %H:%M:%S"))
+                at_middle(car, point, root / f"{n:02d}_x{pose[0] * 100:.0f}_y{pose[1] * 100:.0f}_h{math.degrees(pose[2]):.0f}", obs)
             t_fwd = glide(SPEED, 0.0, pose[2], 6.0, NEAR_M)
             t_side = 0.0
             for side, pan in (("right", -90.0), ("left", 90.0)):
@@ -305,7 +313,11 @@ def walls(label: str) -> None:
                 obs = dict(pose_cm_deg=[x * 100, y * 100, math.degrees(yaw)], pose_from="ultrasonic to two walls, heading by the gyro since the middle",
                            echoes_cm=[e_ahead * 100, e_side * 100], side=side, tags_pose=None if tag_now is None else [tag_now[0] * 100, tag_now[1] * 100, math.degrees(tag_now[2])],
                            time=time.strftime("%Y-%m-%d %H:%M:%S"), pans={})
-                sweep(loc_for(car), feed, point, root / f"{n:02d}_x{x * 100:.0f}_y{y * 100:.0f}_h{math.degrees(yaw):.0f}", obs)
+                folder = root / f"{n:02d}_x{x * 100:.0f}_y{y * 100:.0f}_h{math.degrees(yaw):.0f}"
+                if at_pose is None:
+                    sweep(loc_for(car), feed, point, folder, obs)
+                else:
+                    at_pose(car, point, folder, obs)
             glide(0.0, -math.copysign(SPEED, t_side), pose[2], abs(t_side))
             glide(-SPEED, 0.0, pose[2], t_fwd)
     except Abort as exc:
@@ -322,7 +334,7 @@ def walls(label: str) -> None:
         if feed is not None:
             feed.close()
         car.close()
-    print(f"saved under {root}\nnext: python3 tools/solve_gimbal.py {label}")
+    print(f"saved under {root}\nnext: python3 tools/{next_step.format(label=label)}")
 
 
 def loc_for(car):

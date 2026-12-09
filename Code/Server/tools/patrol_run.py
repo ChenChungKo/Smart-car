@@ -3,8 +3,8 @@
 
     python3 tools/patrol_run.py              # looks, plans and records for a few seconds; the wheels are not driven
     python3 tools/patrol_run.py --arm        # drives
-    options: --inset 25 (cm, corner points from the walls)  --margin 4 (cm kept from things)  --speed 0.13
-             --start-clear 8 (cm around the car that must be empty when it starts: no sensor looks there)
+    options: --inset 25 (cm, corner points from the walls)  --margin 6 (cm kept from things)  --speed 0.13
+             --start-clear 14 (cm around the car that must be empty when it starts: no sensor looks there)
              --seconds 300  --no-window
 
 Only the size of the arena and its wall tags are known; nothing about what stands in it. The parts (patrol/):
@@ -38,12 +38,16 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--arm", action="store_true")
     ap.add_argument("--inset", type=float, default=25.0, help="cm from the walls to the corner points")
-    ap.add_argument("--margin", type=float, default=4.0, help="cm the plan keeps the body off anything occupied")
+    # 6: the map is off by a few cm (pose ~1-3, foot line ~2); with 4 the car touched blocks; 7 left no way between this arena's blocks
+    ap.add_argument("--margin", type=float, default=6.0, help="cm the plan keeps the body off anything occupied")
     ap.add_argument("--speed", type=float, default=0.13)
     ap.add_argument("--seconds", type=float, default=300.0)
     ap.add_argument("--dry-seconds", type=float, default=8.0)
     ap.add_argument("--no-window", action="store_true")
-    ap.add_argument("--start-clear", type=float, default=8.0, help="cm around the car taken as free at the start (no sensor sees beside or behind it)")
+    # The gimbal camera sees no floor nearer than 18 cm to its lens at the nose, and turns no further than 90 deg:
+    # beside and behind the standing car is a band about 12 cm wide that neither it nor the ultrasonic reaches.
+    # Once driving, that floor was ahead of the car before; at the start it is taken on trust, so this must cover it.
+    ap.add_argument("--start-clear", type=float, default=14.0, help="cm around the car taken as free at the start (no sensor sees beside or behind it)")
     opts = ap.parse_args()
     out = SERVER / "route_follow_debug" / "patrol" / time.strftime("%Y%m%d-%H%M%S")
     rec = Recorder(out)

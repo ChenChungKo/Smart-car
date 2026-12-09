@@ -3,6 +3,7 @@
 
     python3 tools/solve_mounts.py 校正1                # all cameras
     python3 tools/solve_mounts.py 校正1 right left     # only these
+    python3 tools/solve_mounts.py cal2+cal3 left right # several surveys solved together
 
 At every survey pose the car pose (your ruler numbers) and the walls' tags are known. A tag corner seen by a camera is
 a ray; the camera's mounting (x, y, z, yaw, pitch on the car, the model of car_nav.json camera_mounts) is whatever
@@ -10,8 +11,11 @@ makes the known tag corners fall on the seen rays at all poses: a robust least-s
 
 Per camera it prints the mount now and solved, the ray error before and after, and the car position that camera's
 single tags give at each pose, before and after, and with the pose held out of the fit (leave-one-pose-out: the number
-that tells whether the solved mount is real or fitted to the noise). Nothing is written to car_nav.json; the proposal
-goes to <survey>/solved_mounts.json.
+that tells whether the solved mount is real or fitted to the noise). Two scores: "single tags" (the median of each tag's
+own pose) and "joint" (one pose fitted to all the tag corners that camera saw at that pose, as aruco_localizer.fuse
+does when the car runs); the held-out joint score is the one to judge a mount by, listed apart for the poses near a
+wall (a body side 25 cm or less from a wall), where the side cameras matter. Nothing is written to car_nav.json; the
+proposal goes to <first survey>/solved_mounts.json.
 
 The 'gimbal' camera is solved at the pan the survey used (straight ahead): its mount is that of the camera on the
 gimbal at pan home, not a fixed mount.
@@ -28,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aruco_localizer import ArucoLocalizer, CAR_PATH, MAP_PATH, car_from_camera, load_json  # noqa: E402
 
 SERVER = Path(__file__).resolve().parents[1]
+LOC = None         # the ArucoLocalizer of main() (the tag corners on the map)
 FOCAL_PX = 400.0   # ray error -> pixels (a pinhole of 400 px focal length)
 GIMBAL_START = {"x_m": 0.10, "y_m": 0.0, "z_m": 0.10, "yaw_deg": 0.0, "pitch_deg": -1.5}
 NAMES = ("x_m", "y_m", "z_m", "yaw_deg", "pitch_deg")
@@ -138,6 +143,53 @@ def pose_errors(loc, camera, mount, obs, poses, pose_indices):
     return out
 
 
+def joint_errors(mount, obs, poses, pose_indices):
+    """Per pose: error of the one car pose that fits all of this camera's tag corners there (cm, cm, deg)."""
+    out = {}
+    for k in pose_indices:
+        mine = [o for o in obs if o[0] == k]
+        if not mine:
+            continue
+        x, y, yaw = poses[k][1]["pose_cm_deg"]
+        truth = np.array([x / 100.0, y / 100.0, math.radians(yaw)])
+
+        def res(p, mine=mine):
+            return ray_residuals_at(mount, mine, p)
+        best = None
+        for d in ((0.03, -0.03, -0.2), (0.03, -0.03, 0.0), (0.03, -0.03, 0.2)):
+            r = least_squares(res, truth + np.array(d), loss="soft_l1", f_scale=3.0)
+            if best is None or r.cost < best.cost:
+                best = r
+        ex, ey = (best.x[:2] - truth[:2]) * 100.0
+        eh = math.degrees((best.x[2] - truth[2] + math.pi) % (2 * math.pi) - math.pi)
+        out[k] = (float(ex), float(ey), float(eh))
+    return out
+
+
+def ray_residuals_at(mount, obs, pose):
+    """ray_residuals with the car at `pose` (m, m, rad) for every observation, instead of the surveyed pose."""
+    cam_T_car = np.linalg.inv(car_from_camera(mount))
+    res = []
+    for _k, tag_id, norm in obs:
+        T = np.linalg.inv(world_T_car(*pose)) @ np.column_stack([LOC.world_corners[tag_id], np.ones(4)]).T
+        pred = (cam_T_car @ T)[:3].T
+        pred /= np.linalg.norm(pred, axis=1, keepdims=True)
+        meas = np.column_stack([norm, np.ones(4)])
+        meas /= np.linalg.norm(meas, axis=1, keepdims=True)
+        res.append(((pred - meas) * FOCAL_PX).ravel())
+    return np.concatenate(res)
+
+
+def near_wall(pose_cm_deg, arena, car, limit_cm: float = 25.0) -> bool:
+    """Is a body side (or end) within limit_cm of a wall? The body is taken as its bounding box at this heading."""
+    x, y, yaw = pose_cm_deg
+    w, h = (float(v) * 100.0 for v in arena["arena_size_m"])
+    bl, bw = (float(v) * 100.0 for v in car.get("body_m", [0.29, 0.18]))
+    c, s_ = abs(math.cos(math.radians(yaw))), abs(math.sin(math.radians(yaw)))
+    hx, hy = (bl * c + bw * s_) / 2.0, (bl * s_ + bw * c) / 2.0
+    return min(x - hx, w - x - hx, y - hy, h - y - hy) <= limit_cm
+
+
 def summary(errs) -> str:
     if not errs:
         return "no fixes"
@@ -148,13 +200,19 @@ def summary(errs) -> str:
 
 
 def main() -> None:
+    global LOC
     label = sys.argv[1] if len(sys.argv) > 1 else "校正1"
     only = sys.argv[2:]
-    folder = SERVER / "route_follow_debug" / "survey" / label
-    poses = load_survey(folder)
-    print(f"{len(poses)} poses in {folder}")
+    folders = [SERVER / "route_follow_debug" / "survey" / name for name in label.split("+")]
+    folder = folders[0]
+    poses = []
+    for f in folders:
+        got = load_survey(f)
+        print(f"{len(got)} poses in {f}")
+        poses += [(f"{f.name}/{name}", o) for name, o in got]
     arena, car = load_json(MAP_PATH), load_json(CAR_PATH)
-    loc = ArucoLocalizer(arena, car)
+    loc = LOC = ArucoLocalizer(arena, car)
+    wall = {k for k, (_n, o) in enumerate(poses) if near_wall(o["pose_cm_deg"], arena, car)}
     mounts = {n: dict(m) for n, m in car["camera_mounts"].items()}
     mounts["gimbal"] = dict(GIMBAL_START)
     proposal = {}
@@ -187,14 +245,27 @@ def main() -> None:
         e_after = pose_errors(loc, camera, solved, obs, poses, indices)
         print("   car pose from this camera, now:    " + summary(e_before))
         print("   car pose from this camera, solved: " + summary(e_after))
-        held = {}
+        held, held_joint = {}, {}
         for k in indices:
             keep = [o for o in obs if o[0] != k]
             rk, _kept = robust_fit(base, keep, poses, loc)
             m = dict(base)
             m.update(dict(zip(NAMES, (float(v) for v in rk.x))))
             held.update(pose_errors(loc, camera, m, [o for o in obs if o[0] == k], poses, [k]))
+            held_joint.update(joint_errors(m, [o for o in obs if o[0] == k], poses, [k]))
         print("   car pose, pose held out of the fit: " + summary(held))
+        jb, ja = joint_errors(base, obs, poses, indices), joint_errors(solved, obs, poses, indices)
+        print("   joint pose, now:    " + summary(jb))
+        print("   joint pose, solved: " + summary(ja))
+        print("   joint pose, held out:          " + summary(held_joint))
+        print("     of it, near a wall:          " + summary({k: v for k, v in held_joint.items() if k in wall}))
+        print("     of it, in the open:          " + summary({k: v for k, v in held_joint.items() if k not in wall}))
+        print("     pose                               tags          now (cm, cm, deg)        held out")
+        for k in indices:
+            tags = sorted({t for kk, t, _n in obs if kk == k})
+            a, b = jb[k], held_joint[k]
+            print(f"     {poses[k][0]:34s} {str(tags):13s} {a[0]:+5.1f} {a[1]:+5.1f} {a[2]:+5.1f}"
+                  f"      {b[0]:+5.1f} {b[1]:+5.1f} {b[2]:+5.1f}{'   wall' if k in wall else ''}")
         loc.cam_T_car[camera] = np.linalg.inv(car_from_camera(base))
         proposal[camera] = {n: round(solved[n], 4) for n in NAMES}
     out = folder / "solved_mounts.json"

@@ -49,12 +49,15 @@ class VioFilter:
         self.P = F @ self.P @ F.T + np.diag([q_pos, q_pos, q_yaw, self.SCALE_DRIFT ** 2 * dt, self.SCALE_DRIFT ** 2 * dt])
 
     def update_tags(self, x: float, y: float, yaw: float, tag_count: int, nearest_m: float, speed: float = 0.0,
-                    sigma_scale: float | None = None) -> bool:
+                    sigma_scale: float | None = None, sigmas: tuple | None = None) -> bool:
         """One pose from the tags of one picture. False: too far from the prediction, not used."""
-        sigma_xy, sigma_yaw = tag_noise(tag_count, nearest_m)
-        scale = self.tag_sigma if sigma_scale is None else sigma_scale
-        sigma_xy = math.hypot(sigma_xy * scale, speed * self.TIMING_S)
-        sigma_yaw *= scale
+        if sigmas is not None:               # the caller knows how good this kind of pose is (m, rad)
+            sigma_xy, sigma_yaw = sigmas
+        else:
+            sigma_xy, sigma_yaw = tag_noise(tag_count, nearest_m)
+            scale = self.tag_sigma if sigma_scale is None else sigma_scale
+            sigma_xy, sigma_yaw = sigma_xy * scale, sigma_yaw * scale
+        sigma_xy = math.hypot(sigma_xy, speed * self.TIMING_S)
         H = np.hstack([np.eye(3), np.zeros((3, 2))])
         R = np.diag([sigma_xy ** 2, sigma_xy ** 2, sigma_yaw ** 2])
         y_ = np.array([x, y, yaw], float) - self.x[:3]

@@ -9,17 +9,20 @@ import time
 
 from pose_kalman import wrap
 from patrol import parking
-from patrol.drive import Follower, Safety, Wheels
+from patrol.drive import HEADING_OK, Follower, Safety, Wheels
 from patrol.estimator import Estimator
+from route_common import SONIC_PIVOT_M
 from patrol.mission import Mission
+from patrol.power import PowerWatch
 from patrol.sensing import Eyes
 from patrol.thinking import Thinker
 from patrol.world import World
 from vio_check import TagLogger
 
-MAX_SIGMA_M = 0.06
+MOVE_FIRST_DEG = 10.0         # a refused move-and-turn is tried as the move alone when the heading is this close
+LOST_SIGMA_M = 0.20          # beyond this it does not know where it is at all; below, the safety check keeps it off the walls it may be near
 WAIT_S = 20.0                 # standing this long for the same kind of reason ends the run
-FIRST_LOOK = (-90, -60, -30, 0, 30, 60, 90, 45, 0, -45, 0)
+FIRST_LOOK = (-90, -60, -30, 0, 30, 60, 90)
 CYCLE_S = 0.012
 
 
@@ -63,7 +66,7 @@ class Navigator:
             echoes.append(self.eyes.echo(7))
         self.home_echoes = (echoes[1], echoes[0])          # (ahead, right)
         sweep = self.eyes.locate()
-        self.rec.event("tags seen standing", **{k: v for k, v in sweep.items() if k != "pose"})
+        self.rec.event("tags seen standing", **sweep)
         start = self.est.measure_standing(echoes[0], sweep)
         if start is None:
             raise Stop("no pose from the tags")
@@ -99,6 +102,10 @@ class Navigator:
         """False when there is no goal left."""
         self.check_stop()
         pose = self.est.advance(self.sent[0], self.sent[1], self.eyes.take_ranges(), self.eyes.take_tag_rows())
+        while self.est.resets:       # the filter had lost its way (refused tag poses agreeing with each other): logged
+            r = self.est.resets.pop(0)
+            self.rec.event("estimate restarted from the tags", was_cm_deg=[r["was"][0] * 100, r["was"][1] * 100, math.degrees(r["was"][2])],
+                           now_cm_deg=[r["now"][0] * 100, r["now"][1] * 100, math.degrees(r["now"][2])], rows=r["rows"])
         self.world.mark_body(*pose, *self.half)
         goal = self.mission.current()
         if goal is None:
@@ -116,24 +123,45 @@ class Navigator:
         """(command, why it stands still or None, what the follower aimed at, what the safety check found)."""
         path = self.thinker.path if self.thinker.path_goal is goal else None
         sigma = self.est.sigma_m()
-        if sigma > MAX_SIGMA_M:
+        if sigma > LOST_SIGMA_M:
             return (0.0, 0.0, 0.0), f"pose uncertain ({sigma * 100:.0f} cm)", {}, {}
         if not path:
+            look = self.thinker.look_at
+            if look is not None:     # the gimbal turns to the floor a path would need, not straight ahead
+                c, s = math.cos(pose[2]), math.sin(pose[2])
+                px, py = pose[0] + SONIC_PIVOT_M * c, pose[1] + SONIC_PIVOT_M * s
+                tx, ty = look[0] - px, look[1] - py
+                self.eyes.aim_deg = math.degrees(math.atan2(-s * tx + c * ty, c * tx + s * ty))
             return (0.0, 0.0, 0.0), "no path: " + self.thinker.note, {}, {}
         cmd, info = self.follower.command(pose, path, goal)
-        tx, ty = info["target"][0] - pose[0], info["target"][1] - pose[1]
+        look = self.thinker.look_at
+        end = math.hypot(path[-1][0] - pose[0], path[-1][1] - pose[1]) < 0.03
+        tx, ty = (look[0] - pose[0], look[1] - pose[1]) if (look is not None and end) else (info["target"][0] - pose[0], info["target"][1] - pose[1])
         c, s = math.cos(pose[2]), math.sin(pose[2])
         self.eyes.aim_deg = math.degrees(math.atan2(-s * tx + c * ty, c * tx + s * ty)) if math.hypot(tx, ty) > 0.01 else 0.0
-        ok, safety = self.safety.check(self.world.log, pose, cmd)
+        unsure = self.est.sigma_xy()
+        reach = info.get("to_end_m")
+        ok, safety = self.safety.check(self.world.log, pose, cmd, unsure, reach)
+        if not ok and safety.get("kind") == "unseen":     # look right where the body would go next
+            ax, ay = safety["at"][0] - (pose[0] + SONIC_PIVOT_M * c), safety["at"][1] - (pose[1] + SONIC_PIVOT_M * s)
+            self.eyes.aim_deg = math.degrees(math.atan2(-s * ax + c * ay, c * ax + s * ay))
         if ok:
             return cmd, None, info, safety
-        turn_only = (0.0, 0.0, cmd[2])
-        if abs(cmd[2]) > 1e-3 and self.safety.check(self.world.log, pose, turn_only)[0]:
+        # the move or the turn alone may be safe where both together are not (a corner swinging into something
+        # beside the car): a small heading error waits, a large one is turned first
+        move_only, turn_only = (cmd[0], cmd[1], 0.0), (0.0, 0.0, cmd[2])
+        if (abs(cmd[0]) + abs(cmd[1]) > 1e-4 and abs(info.get("heading_err_deg", 0.0)) < MOVE_FIRST_DEG
+                and self.safety.check(self.world.log, pose, move_only, unsure, reach)[0]):
+            return move_only, None, info, dict(safety, allowed="moving without turning")
+        if (abs(info.get("heading_err_deg", 0.0)) > math.degrees(HEADING_OK) and any(self.wheels.mix(*turn_only))
+                and self.safety.check(self.world.log, pose, turn_only, unsure, reach)[0]):
             return turn_only, None, info, dict(safety, allowed="turning only")
         return (0.0, 0.0, 0.0), f"{safety['kind']} ahead", info, safety
 
     def act(self, pose, cmd, why, info, safety, goal, state: str | None = None) -> None:
         now = time.monotonic()
+        if why is None and state is None and goal is not None and not any(self.wheels.mix(*cmd)):
+            why = "wheels idle: the command is too small for the wheels"     # counts as standing: the 20 s limit sees it
         if why is None:
             self.waiting_since = None
         else:
@@ -181,6 +209,8 @@ class Navigator:
             if self.car.motor is None:
                 print(f"DRY-RUN: looking, planning and recording for {self.opts.dry_seconds:.0f} s; the wheels are not driven. Add --arm to drive.", flush=True)
             self.eyes.start()
+            self.power = PowerWatch(self.rec)
+            self.power.start()
             self.thinker.start()
             t0 = time.monotonic()
             while self.step():
@@ -217,6 +247,10 @@ class Navigator:
             self.eyes.close()
         if self.tags is not None:
             self.tags.stop.set()
+        power = getattr(self, "power", None)
+        if power is not None:
+            power.halt.set()
+            self.result.update(power=dict(throttled=None if power.flags is None else hex(power.flags), lowest_5v=power.lowest_5v))
         total = max(1, sum(self.waits.values()) + 1)
         self.result.update(reason=reason, seconds=seconds, start=getattr(self, "start", None),
                            goals_reached=0 if self.mission is None else self.mission.index - len(self.mission.skipped),

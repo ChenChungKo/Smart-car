@@ -104,8 +104,8 @@
   "imu": {
     "model": "GY-95T",
     "port": "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0",
-    "gyro_z_scale": 1.0,
-    "note": "2026-11-03 checked against the arena tags (tools/imu_live.py --align, route_follow_debug/imu/align_20261103.txt): 7 counter-clockwise turns of 41-50 deg, 318 deg in all; the raw gyro z agrees with the tags to 0.03 % (per turn 0-1.9 % short, std 0.7 %), so the scale is 1.000. The earlier 0.989 came from turning the car by hand back to where it started, which overshot by about 1 %. Clockwise turns not checked against the tags yet. Axes: IMU X = car rear, Y = car right, Z = up (z gyro + = counter-clockwise)."
+    "gyro_z_scale": 1.0017,
+    "note": "2026-11-17 gyro_z_scale 1.0 -> 1.0017 (tools/gyro_direction_test.py, route_follow_debug/imu/gyro_direction_20261117-142222.json): 3 x 720 deg left only and 3 x 720 deg right only in 45 deg steps, against the tags before and after each run, the bias re-measured at the run's own stops: the raw gyro reads 0.9984 (left) and 0.9982 (right) of the true turn (sd 0.15-0.4 deg per 720 deg), so no left/right difference and 1 / 0.9983 = 1.0017. Replayed on route_follow_debug/vio/20261109-220634 it changes the heading by about 0.1 deg. Earlier: 2026-11-03 checked against the arena tags (tools/imu_live.py --align, route_follow_debug/imu/align_20261103.txt): 7 counter-clockwise turns of 41-50 deg, 318 deg in all; the raw gyro z agrees with the tags to 0.03 % (per turn 0-1.9 % short, std 0.7 %), so the scale is 1.000. The earlier 0.989 came from turning the car by hand back to where it started, which overshot by about 1 %. Clockwise turns not checked against the tags yet. Axes: IMU X = car rear, Y = car right, Z = up (z gyro + = counter-clockwise)."
   },
   "nav": {
     "gimbal_pitch_deg": -3.37,

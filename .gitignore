@@ -25,3 +25,11 @@ Code/Server/aruco_print/
 Code/Server/route_follow_debug/
 surround.jpg
 Code/Server/front.jpg
+
+# Kept on the Pi only (2026-12-09): backups, debug pictures, reports, papers, measurement dumps
+Code/Server/**/*.bak-*
+Code/Server/*_debug/
+Code/Server/route_sim_debug_*/
+Code/Server/report_*/
+Code/Server/paper/
+Code/Server/camera_budget/

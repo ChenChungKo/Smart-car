@@ -1,4 +1,4 @@
-"""The gimbal looks where the car is going: camera foot line (IMU tilt applied) and ultrasonic into the map, every look kept.
+"""The gimbal looks where the car is going: camera foot line and ultrasonic into the map, every look kept.
 
 The same picture is searched for wall tags: the gimbal camera sees tags the fixed cameras do not (things in the arena hide
 them), and where it is at each pan angle is known (gimbal_mount.py, car_nav.json "gimbal_tags")."""
@@ -16,6 +16,8 @@ from foot_cam import HEIGHT, MAX_RANGE_M, FootCamera, GimbalFeed
 from gimbal_mount import car_T_camera
 from route_common import SONIC_ARM_M, SONIC_PIVOT_M
 from servo import PAN_APPROACH, PAN_MIN, servo_pan_for_bearing
+from pose_kalman import tag_noise
+from vio import VioFilter
 from vio_check import LATENCY_S
 
 SETTLE_S = 0.10                     # after the gimbal has arrived
@@ -23,6 +25,34 @@ TRAVEL_S_PER_DEG = 0.14 / 60.0      # how long it takes to get there (MG90S, wit
 MAX_TURN_DPS = 25.0                 # faster than this the picture is smeared: only the echo is used
 SCAN_OFFSETS = (0.0, -25.0, 25.0, 0.0, -50.0, 50.0)   # about the direction of travel
 FREE_RANGE_M = min(0.45, MAX_RANGE_M)
+
+
+def look_sigmas(nearest_m: float) -> tuple[float, float]:
+    """(m, rad) of the car pose from one gimbal picture, by its nearest tag. From the 14-pose survey (154 single-look fits):
+    RMS 2.4 cm with the nearest tag within 0.5 m, 3.5 at 0.5-0.8 m, 8.9 at 0.8-1.0 m, 12 at 1.0-1.2 m; heading 3-5 deg."""
+    return math.hypot(0.02, 0.10 * nearest_m ** 2), math.radians(math.hypot(3.0, 3.0 * nearest_m ** 2))
+
+
+def camera_into_map(cam: FootCamera, world, view, pose) -> tuple[np.ndarray, np.ndarray]:
+    """One view's feet into the map: a hit at each foot, free floor up to it, and free floor as far as the camera is
+    trusted where no foot is seen. Returns the hits and the far ends of the free rays (car frame)."""
+    px, py, yaw = pose
+    c, sn = math.cos(yaw), math.sin(yaw)
+    to_world = lambda p: np.column_stack([px + c * p[:, 0] - sn * p[:, 1], py + sn * p[:, 0] + c * p[:, 1]]) if len(p) else np.zeros((0, 2))
+    m = cam.mount(view.pan)
+    cam_xy = np.array([m["x_m"], m["y_m"]])
+    ok = view.usable & (view.rows < HEIGHT)
+    rows = np.where(view.rows >= 0, view.rows, HEIGHT - 1)        # no foot in the column: the floor at the bottom gives the direction
+    floor = cam.project(np.column_stack([view.cols[ok], rows[ok]]), view.pan)
+    d = floor - cam_xy
+    rng = np.hypot(d[:, 0], d[:, 1])
+    good = ~np.isnan(rng)
+    is_hit = good & (view.rows[ok] >= 0) & (rng < MAX_RANGE_M)
+    hits = floor[is_hit]
+    far = good & ~is_hit
+    ends = cam_xy + d[far] / np.maximum(rng[far], 1e-6)[:, None] * FREE_RANGE_M
+    world.add_camera(to_world(cam_xy.reshape(1, 2))[0], to_world(hits), to_world(ends), to_world(view.close))
+    return hits, ends
 
 
 class Sonar(threading.Thread):
@@ -62,7 +92,7 @@ class Eyes(threading.Thread):
         super().__init__(daemon=True)
         self.car, self.world, self.pose_at, self.i2c, self.rec = car, world, pose_at, i2c_lock, recorder
         self.cam = FootCamera(car.car)
-        self.cam.geometry["pitch_deg"] = float(car.car.get("nav", {}).get("gimbal_pitch_deg", self.cam.geometry["pitch_deg"]))
+        self.arena = tuple(float(v) for v in car.arena["arena_size_m"])
         self.feed = GimbalFeed().start()
         self.feed.wait_ready()
         self.sonar = Sonar(car.sensors)
@@ -107,25 +137,28 @@ class Eyes(threading.Thread):
             self.loc.cam_T_car[name] = np.linalg.inv(car_T_camera(self.gimbal_model, pan))
         return [f for f in self.loc.observe(name, frame)[0] if f.usable]
 
-    def locate(self, pans=(-90, -60, -30, 0, 30, 60, 90)) -> dict | None:
-        """Standing: one pose from every tag the gimbal sees around and the front and rear cameras see (a joint fit)."""
-        fixes, seen = [], {}
+    def locate(self, pans=(-90, -60, -30, 0, 30, 60, 90)) -> dict:
+        """Standing: one pose per picture (each gimbal pan, the front and the rear camera), each with how good it is.
+
+        Not one fit of all pictures together: the servo points each pan 1-2 deg off, the same angle at every tag of that
+        picture, so a tag 10 cm away and tags 1.4 m away seen at other pans cannot all fit one pose, and a count of the
+        tags that agree keeps the many far ones and drops the near one, which is the one that tells where the car is."""
+        poses, seen = [], {}
+        def add(source, fixes, sigmas):
+            seen[source] = sorted(f.tag_id for f in fixes)
+            joint = self.loc.fuse(fixes, time.monotonic()) if fixes else None
+            if joint is not None:
+                near = min(f.distance for f in joint.fixes)
+                poses.append(dict(source=source, pose=(joint.x, joint.y, joint.yaw), tags=seen[source], nearest=near, sigmas=sigmas(len({f.tag_id for f in joint.fixes}), near)))
         for pan in pans:
             p = self.point(float(pan))
             time.sleep(SETTLE_S + 0.15)
-            got = self.tag_fixes(self.feed.fresh(time.monotonic(), 1.0), p)
-            fixes += got
-            seen[f"gimbal {p:+.0f}"] = sorted(f.tag_id for f in got)
+            add(f"gimbal {p:+.0f}", self.tag_fixes(self.feed.fresh(time.monotonic(), 1.0), p), lambda n, near: look_sigmas(near))
         for name, grabber in self.car.grabbers.items():
             frame = grabber.latest()[0]
             if frame is not None:
-                got = [f for f in self.loc.observe(name, frame)[0] if f.usable]
-                fixes += got
-                seen[name] = sorted(f.tag_id for f in got)
-        pose = self.loc.fuse(fixes, time.monotonic()) if fixes else None
-        if pose is None:
-            return dict(pose=None, seen=seen, why=self.loc.last_reject)
-        return dict(pose=(pose.x, pose.y, pose.yaw), seen=seen, tags=len({f.tag_id for f in pose.fixes}), views=len(pose.fixes), rms_px=pose.rms_px)
+                add(name, [f for f in self.loc.observe(name, frame)[0] if f.usable], lambda n, near: tuple(v * VioFilter.TAG_SIGMA for v in tag_noise(n, near)))
+        return dict(poses=poses, seen=seen)
 
     def echo(self, reads: int = 1, timeout: float = 0.3) -> float | None:
         """Median of `reads` fresh readings (m); None when there was no echo."""
@@ -144,9 +177,8 @@ class Eyes(threading.Thread):
         frame = self.feed.fresh(t, 0.6)
         px, py, yaw = self.pose_at(t)
         s = self.car.gyro.imu.latest()
-        tilt = (s.rpy_deg[1], s.rpy_deg[0]) if s is not None else (0.0, 0.0)
+        tilt = (s.rpy_deg[1], s.rpy_deg[0]) if s is not None else (0.0, 0.0)     # kept in the record only: see FootCamera.project
         c, sn = math.cos(yaw), math.sin(yaw)
-        to_world = lambda p: np.column_stack([px + c * p[:, 0] - sn * p[:, 1], py + sn * p[:, 0] + c * p[:, 1]]) if len(p) else np.zeros((0, 2))
         a = math.radians(pan)
         rec = dict(t=t, pan=pan, echo=echo, pose=[px, py, yaw], tilt=list(tilt), hits=0, free=0, close=0, used="echo only")
         if echo is not None:
@@ -162,24 +194,13 @@ class Eyes(threading.Thread):
             joint = self.loc.fuse(fixes, t) if fixes else None
             rec["tags"] = sorted(f.tag_id for f in fixes)
             if joint is not None:
-                z = dict(x=joint.x, y=joint.y, yaw=joint.yaw, tags=len({f.tag_id for f in joint.fixes}), nearest=min(f.distance for f in joint.fixes))
-                self.tag_rows.append(dict(t=t + LATENCY_S, camera="gimbal", pose=z))
+                near = min(f.distance for f in joint.fixes)
+                z = dict(x=joint.x, y=joint.y, yaw=joint.yaw, tags=len({f.tag_id for f in joint.fixes}), nearest=near, sigmas=look_sigmas(near))
+                self.tag_rows.append(dict(t=t + LATENCY_S, camera="gimbal", pose=z,
+                                          view=("gimbal", round(pan / 10.0), tuple(sorted({f.tag_id for f in joint.fixes})))))
                 rec["tag_pose"] = [z["x"], z["y"], z["yaw"]]
-            view = self.cam.observe(frame, pan, keep_frame=True, tilt=tilt)
-            m = self.cam.mount(pan)
-            cam_xy = np.array([m["x_m"], m["y_m"]])
-            ok = view.usable & (view.rows < HEIGHT)
-            rows = np.where(view.rows >= 0, view.rows, HEIGHT - 1)        # no foot in the column: the floor at the bottom gives the direction
-            floor = self.cam.project(np.column_stack([view.cols[ok], rows[ok]]), pan, tilt)
-            d = floor - cam_xy
-            rng = np.hypot(d[:, 0], d[:, 1])
-            good = ~np.isnan(rng)
-            is_hit = good & (view.rows[ok] >= 0) & (rng < MAX_RANGE_M)
-            hits = floor[is_hit]
-            far = good & ~is_hit
-            ends = cam_xy + d[far] / np.maximum(rng[far], 1e-6)[:, None] * FREE_RANGE_M
-            origin = to_world(cam_xy.reshape(1, 2))[0]
-            self.world.add_camera(origin, to_world(hits), to_world(ends), to_world(view.close))
+            view = self.cam.observe(frame, pan, keep_frame=True)
+            hits, ends = camera_into_map(self.cam, self.world, view, (px, py, yaw))
             rec.update(hits=int(len(hits)), free=int(len(ends)), close=int(len(view.close)), used="camera and echo")
             self.looks += 1
         rec["file"] = self.rec.look(rec, frame)
@@ -209,7 +230,7 @@ class Eyes(threading.Thread):
         if last is None:
             return None
         if last["view"] is not None:
-            return self.cam.draw(last["view"])
+            return self.cam.draw(last["view"], self.cam.outlines(last["view"], last["pose"], self.arena))
         return cv2.resize(last["frame"], (640, 480))
 
     def close(self) -> None:

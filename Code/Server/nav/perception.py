@@ -1,6 +1,6 @@
 """Camera, ultrasonic and IMU together: the gimbal looks where the car is going and every look updates the map.
 
-The camera finds where things meet the floor; the IMU's tilt corrects that projection and its turn rate rejects smeared
+The camera finds where things meet the floor; the IMU's turn rate rejects smeared
 pictures; the ultrasonic on the same gimbal measures the distance directly and clears what is not there (a reflection on
 the floor has no echo).
 """
@@ -27,7 +27,6 @@ class Eyes(threading.Thread):
         super().__init__(daemon=True)
         self.car, self.world, self.pose_at = car, world, pose_at
         self.cam = FootCamera(car.car)
-        self.cam.geometry["pitch_deg"] = float(car.car.get("nav", {}).get("gimbal_pitch_deg", self.cam.geometry["pitch_deg"]))
         self.feed = GimbalFeed().start()
         self.feed.wait_ready()
         self.heading_deg = 0.0     # direction of travel relative to the nose, set by the controller
@@ -49,7 +48,6 @@ class Eyes(threading.Thread):
             return
         px, py, yaw = pose
         sample = car.gyro.imu.latest() if car.gyro is not None else None
-        tilt = (sample.rpy_deg[1], sample.rpy_deg[0]) if sample is not None else (0.0, 0.0)   # nose up, right side up
         c, s = math.cos(yaw), math.sin(yaw)
         world = lambda p: np.column_stack([px + c * p[:, 0] - s * p[:, 1], py + s * p[:, 0] + c * p[:, 1]])
         a = math.radians(pan)
@@ -60,7 +58,7 @@ class Eyes(threading.Thread):
         if sample is not None and abs(sample.gyro_dps[2]) > MAX_TURN_DPS:
             self.smeared += 1
             return
-        view = self.cam.observe(frame, pan, tilt=tilt)
+        view = self.cam.observe(frame, pan)
         points = view.points[~np.isnan(view.points[:, 0])]
         m = self.cam.mount(pan)
         self.world.add_foot((px + c * m["x_m"] - s * m["y_m"], py + s * m["x_m"] + c * m["y_m"]), world(points), world(view.close))

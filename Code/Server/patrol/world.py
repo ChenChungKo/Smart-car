@@ -23,6 +23,12 @@ WALL_BAND_M = 0.07                # a reading this close to the arena's edge is 
 CAM_HIT, CAM_FREE = 0.6, -0.4     # per look: two looks make a cell occupied
 CAM_DEPTH_M = 0.02
 SONIC_HIT, SONIC_FREE = 0.5, -0.2
+# Nearer than this the gimbal camera sees no floor (its frame bottom is 18 cm from the lens): the echo is the only
+# evidence there, and one is enough. 2026-11-14 the car turned into a block an echo had put 7 cm away, not on the map.
+SONIC_ALONE_M, SONIC_HIT_ALONE = 0.25, OCCUPIED + 0.2
+# The beam is +-8..15 deg wide: an echo from 0.9 m could have come from anywhere along an arc 25-45 cm long, and those
+# arcs made walls of nothing across the top-left corner (2026-11-14). Beyond the camera's reach it only clears the ray.
+SONIC_HIT_MAX_M = 0.50
 SONIC_HALF_DEG = 8.0
 SONIC_KEEPS_ABOVE = 0.3           # the ultrasonic does not clear a cell the camera holds above this
 BODY_FREE = -1.5
@@ -80,11 +86,11 @@ class World:
             return
         offs = np.radians(np.arange(-SONIC_HALF_DEG, SONIC_HALF_DEG + 0.1, 2.0))
         arc = np.column_stack([origin[0] + range_m * np.cos(angle + offs), origin[1] + range_m * np.sin(angle + offs)])
-        hit = self._mask(arc) & ~self.wall_band
+        hit = (self._mask(arc) & ~self.wall_band) if range_m < SONIC_HIT_MAX_M else np.zeros_like(self.wall_band)
         end = (origin[0] + range_m * math.cos(angle), origin[1] + range_m * math.sin(angle))
         free = self._mask(self._ray_points(origin, [end], 0.06)) & ~hit
         with self.lock:
-            self.log[hit] += SONIC_HIT
+            self.log[hit] += SONIC_HIT_ALONE if range_m < SONIC_ALONE_M else SONIC_HIT
             self.log[free & (self.log < SONIC_KEEPS_ABOVE)] += SONIC_FREE
             np.clip(self.log, *LIMIT, out=self.log)
             self.version += 1
@@ -104,6 +110,12 @@ class World:
         end = (origin[0] + dist_m * math.cos(angle), origin[1] + dist_m * math.sin(angle))
         on_ray = self._mask(self._ray_points(origin, [end], 0.08))
         return bool((self.log[on_ray] > OCCUPIED).any())
+
+    def clear(self) -> None:
+        """Forget everything (the map was drawn around a pose that turned out wrong)."""
+        with self.lock:
+            self.log[:] = 0.0
+            self.version += 1
 
     def snapshot(self) -> np.ndarray:
         with self.lock:

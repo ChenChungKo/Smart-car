@@ -29,6 +29,7 @@ class Mission:
         self.goals = [Goal(*corners[(first + n) % 4]) for n in range(4)] + [Goal("home", start[0], start[1], start[2], 0.03)]
         self.index = 0
         self.skipped: list = []
+        self.deferred: set = set()
 
     def current(self) -> Goal | None:
         return self.goals[self.index] if self.index < len(self.goals) else None
@@ -43,6 +44,18 @@ class Mission:
         if skipped:
             self.skipped.append(self.goals[self.index].name)
         self.index += 1
+
+    def defer(self) -> str:
+        """The current goal cannot be reached from here: try it again after the others (before home), or give it up
+        if that was already done. 'deferred' or 'skipped'."""
+        g = self.goals[self.index]
+        if g.name in self.deferred or g.name == "home":
+            self.advance(skipped=True)
+            return "skipped"
+        self.deferred.add(g.name)
+        g = self.goals.pop(self.index)
+        self.goals.insert(len(self.goals) - 1, g)      # just before home
+        return "deferred"
 
     @staticmethod
     def place(space, goal: Goal, reach_m: float = 0.16):
