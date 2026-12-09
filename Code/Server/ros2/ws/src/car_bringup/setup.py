@@ -1,0 +1,33 @@
+from glob import glob
+
+from setuptools import setup
+
+package_name = "car_bringup"
+
+setup(
+    name=package_name,
+    version="0.1.0",
+    packages=[package_name],
+    data_files=[
+        ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
+        ("share/" + package_name, ["package.xml"]),
+        ("share/" + package_name + "/launch", glob("launch/*.py")),
+        ("share/" + package_name + "/rviz", glob("rviz/*.rviz")),
+    ],
+    install_requires=["setuptools"],
+    zip_safe=True,
+    description="ROS 2 nodes for the Freenove 4WD car",
+    license="MIT",
+    entry_points={
+        "console_scripts": [
+            "imu_node = car_bringup.imu_node:main",
+            "base_node = car_bringup.base_node:main",
+            "odom_node = car_bringup.odom_node:main",
+            "gimbal_node = car_bringup.gimbal_node:main",
+            "ultrasonic_node = car_bringup.ultrasonic_node:main",
+            "battery_node = car_bringup.battery_node:main",
+            "usb_camera_node = car_bringup.usb_camera_node:main",
+            "print_urdf = car_bringup.urdf:main",
+        ],
+    },
+)

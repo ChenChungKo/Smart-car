@@ -1,19 +1,39 @@
-# ROS 2 Jazzy (Ubuntu 24.04) for the car: lidar driver, mapping, IMU fusion and rviz2.
+# ROS 2 Jazzy (Ubuntu 24.04) for the car: its nodes (car_bringup), the lidar driver, mapping, IMU fusion, rviz2 and rqt.
 # Build: ros2/build.sh    Run: ros2/run.sh
 FROM ros:jazzy-ros-base
 
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ros-jazzy-rviz2 \
+        ros-jazzy-rviz-imu-plugin \
         ros-jazzy-slam-toolbox \
         ros-jazzy-rplidar-ros \
         ros-jazzy-robot-localization \
+        ros-jazzy-robot-state-publisher \
         ros-jazzy-tf2-tools \
+        ros-jazzy-cv-bridge \
+        ros-jazzy-teleop-twist-keyboard \
+        ros-jazzy-rqt-plot \
+        ros-jazzy-rqt-image-view \
+        ros-jazzy-rqt-graph \
+        ros-jazzy-rqt-topic \
         ros-jazzy-demo-nodes-py \
         python3-serial \
+        python3-smbus \
+        python3-lgpio \
+        python3-gpiozero \
+        python3-opencv \
+        python3-numpy \
+        v4l-utils \
         python3-colcon-common-extensions \
         git \
     && rm -rf /var/lib/apt/lists/*
+
+# The car's own code (Code/Server) is mounted at /car by run.sh; the nodes import it from there.
+ENV CAR_SERVER_DIR=/car \
+    PYTHONDONTWRITEBYTECODE=1 \
+    LG_WD=/tmp \
+    GPIOZERO_PIN_FACTORY=lgpio
 
 # Every shell in the container has ROS and the car's own workspace (if built).
 RUN echo 'source /opt/ros/jazzy/setup.bash' >> /root/.bashrc \

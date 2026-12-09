@@ -1,0 +1,99 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+  - Class: rviz_common/Views
+    Name: Views
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid
+      Enabled: true
+      Cell Size: 0.1
+      Plane Cell Count: 30
+      Color: 160; 160; 164
+      Reference Frame: <Fixed Frame>
+    - Class: rviz_default_plugins/RobotModel
+      Name: Car
+      Enabled: true
+      Description Source: Topic
+      Description Topic:
+        Value: /robot_description
+        Durability Policy: Transient Local
+      Alpha: 1
+    - Class: rviz_default_plugins/TF
+      Name: TF
+      Enabled: true
+      Show Names: false
+      Show Axes: true
+      Show Arrows: false
+      Marker Scale: 0.15
+    - Class: rviz_default_plugins/Odometry
+      Name: Odom
+      Enabled: true
+      Topic:
+        Value: /odom
+      Keep: 200
+      Position Tolerance: 0.01
+      Angle Tolerance: 0.05
+      Shape:
+        Value: Arrow
+        Shaft Length: 0.08
+        Shaft Radius: 0.004
+        Head Length: 0.02
+        Head Radius: 0.01
+        Color: 255; 170; 0
+      Covariance:
+        Value: false
+    - Class: rviz_imu_plugin/Imu
+      Name: IMU
+      Enabled: true
+      Topic:
+        Value: /imu/data
+      Box properties:
+        Enable box: true
+        x_scale: 0.06
+        y_scale: 0.04
+        z_scale: 0.01
+        Box color: 0; 200; 80
+        Box alpha: 0.6
+      Axes properties:
+        Enable axes: true
+        Axes scale: 0.15
+      Acceleration properties:
+        Enable acceleration: false
+    - Class: rviz_default_plugins/Range
+      Name: Ultrasonic
+      Enabled: true
+      Topic:
+        Value: /ultrasonic
+      Color: 0; 150; 255
+      Alpha: 0.4
+    - Class: rviz_default_plugins/Image
+      Name: Gimbal camera
+      Enabled: true
+      Topic:
+        Value: /camera/gimbal/image_raw
+  Global Options:
+    Fixed Frame: odom
+    Background Color: 48; 48; 48
+    Frame Rate: 15
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Select
+    - Class: rviz_default_plugins/Measure
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Name: Current View
+      Distance: 1.0
+      Focal Point:
+        X: 0
+        Y: 0
+        Z: 0.05
+      Pitch: 0.6
+      Yaw: 3.6
+      Target Frame: base_footprint
+Window Geometry:
+  Width: 1200
+  Height: 800

@@ -1,0 +1,127 @@
+"""/odom and the odom -> base_footprint transform, from what the wheels were given and the gyro.
+
+The car has no wheel encoders, so this is dead reckoning, the same as the car's timed drives:
+  - heading: the yaw of /imu/data (the z gyro, bias removed, car_nav.json gyro_z_scale); without the IMU the
+    commanded turn rate;
+  - distance: /base/cmd_applied times how much faster than car_nav.json the car drives on this battery
+    (tools/explore_map.py speed_scale, from /battery).
+It drifts: drives are off by a few percent (more at the first ~0.2 s of a drive, the start loss, not modelled here).
+Something that sees the arena (tags now, the lidar later) has to correct it, through map -> odom.
+"""
+from __future__ import annotations
+
+import math
+import time
+
+import rclpy
+from geometry_msgs.msg import TransformStamped, TwistStamped
+from nav_msgs.msg import Odometry
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from sensor_msgs.msg import BatteryState, Imu
+from tf2_ros import TransformBroadcaster
+
+# tools/explore_map.py: SPEED_AT_V, SPEED_LIMITS and speed_scale() (kept equal; that tool's imports are too heavy here).
+SPEED_AT_V = (7.4, 1.148, 0.145)      # V, scale there, more per V
+SPEED_LIMITS = (0.95, 1.25)
+
+
+def speed_scale(volts: float | None) -> float:
+    if volts is None or volts < 6.0:
+        return 1.0
+    at, there, per_v = SPEED_AT_V
+    return min(max(there + per_v * (volts - at), SPEED_LIMITS[0]), SPEED_LIMITS[1])
+
+
+def yaw_of(q) -> float:
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+class OdomNode(Node):
+    def __init__(self) -> None:
+        super().__init__("odom_node")
+        self.odom_frame = self.declare_parameter("odom_frame", "odom").value
+        self.base_frame = self.declare_parameter("base_frame", "base_footprint").value
+        self.publish_tf = bool(self.declare_parameter("publish_tf", True).value)
+        self.x = self.y = self.yaw = 0.0
+        self.dist = 0.0                               # metres driven, for the covariance
+        self.imu_yaw0 = None
+        self.imu_yaw = None
+        self.imu_t = None
+        self.volts = None
+        self.cmd = (0.0, 0.0, 0.0)
+        self.last = time.monotonic()
+        self.create_subscription(TwistStamped, "base/cmd_applied", self._on_cmd, 10)
+        self.create_subscription(Imu, "imu/data", self._on_imu, 50)
+        self.create_subscription(BatteryState, "battery", self._on_battery, 2)
+        self.pub = self.create_publisher(Odometry, "odom", 10)
+        self.tf = TransformBroadcaster(self)
+        self.create_timer(1.0 / 30.0, self._tick)
+
+    def _on_cmd(self, msg: TwistStamped) -> None:
+        self.cmd = (msg.twist.linear.x, msg.twist.linear.y, msg.twist.angular.z)
+
+    def _on_imu(self, msg: Imu) -> None:
+        yaw = yaw_of(msg.orientation)
+        if self.imu_yaw0 is None:
+            self.imu_yaw0 = yaw - self.yaw            # keep the heading odom already has
+        self.imu_yaw = yaw
+        self.imu_t = time.monotonic()
+
+    def _on_battery(self, msg: BatteryState) -> None:
+        self.volts = msg.voltage if msg.present else None
+
+    def _tick(self) -> None:
+        now = time.monotonic()
+        dt, self.last = min(now - self.last, 0.2), now
+        vx, vy, wz = self.cmd
+        imu_ok = self.imu_t is not None and now - self.imu_t < 0.5
+        if imu_ok:
+            yaw = self.imu_yaw - self.imu_yaw0
+            self.yaw = math.atan2(math.sin(yaw), math.cos(yaw))
+        else:
+            self.imu_yaw0 = None                      # re-anchor when it comes back
+            self.yaw = math.atan2(math.sin(self.yaw + wz * dt), math.cos(self.yaw + wz * dt))
+        k = speed_scale(self.volts)
+        c, s = math.cos(self.yaw), math.sin(self.yaw)
+        self.x += (vx * c - vy * s) * k * dt
+        self.y += (vx * s + vy * c) * k * dt
+        self.dist += math.hypot(vx, vy) * k * dt
+
+        stamp = self.get_clock().now().to_msg()
+        odom = Odometry()
+        odom.header.stamp, odom.header.frame_id, odom.child_frame_id = stamp, self.odom_frame, self.base_frame
+        odom.pose.pose.position.x, odom.pose.pose.position.y = self.x, self.y
+        odom.pose.pose.orientation.z, odom.pose.pose.orientation.w = math.sin(self.yaw / 2), math.cos(self.yaw / 2)
+        # 1 sigma: 1 cm plus 5 % of the distance driven (timed drives measured 2 cm per ~0.5 m segment,
+        # project notes 2026-12-08); heading 3 deg with the IMU, 10 deg without.
+        sxy = 0.01 + 0.05 * self.dist
+        odom.pose.covariance[0] = odom.pose.covariance[7] = sxy * sxy
+        odom.pose.covariance[35] = math.radians(3.0 if imu_ok else 10.0) ** 2
+        odom.twist.twist.linear.x, odom.twist.twist.linear.y = vx * k, vy * k
+        odom.twist.twist.angular.z = wz
+        odom.twist.covariance[0] = odom.twist.covariance[7] = 0.0004
+        odom.twist.covariance[35] = 0.01
+        self.pub.publish(odom)
+        if self.publish_tf:
+            t = TransformStamped()
+            t.header.stamp, t.header.frame_id, t.child_frame_id = stamp, self.odom_frame, self.base_frame
+            t.transform.translation.x, t.transform.translation.y = self.x, self.y
+            t.transform.rotation.z, t.transform.rotation.w = math.sin(self.yaw / 2), math.cos(self.yaw / 2)
+            self.tf.sendTransform(t)
+
+
+def main() -> None:
+    rclpy.init()
+    node = OdomNode()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()
