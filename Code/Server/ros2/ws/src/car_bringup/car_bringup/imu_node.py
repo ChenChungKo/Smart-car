@@ -5,7 +5,8 @@ sign. Reading uses imu.Gy95t, the same class the car's tools use.
 
 Orientation: roll and pitch follow gravity (a complementary filter on the gyro, time constant `tilt_tau_s`), yaw is
 the z gyro summed from start, minus the bias measured while the car stands still at start, times car_nav.json
-imu.gyro_z_scale. The magnetometer is not used for heading (the arena's field is too weak and bent; project notes).
+imu.gyro_z_scale. The bias waits for the car to stand still: at launch the gimbal servo centres itself and shakes the
+car, so `bias_seconds` windows are tried until one is quiet, for up to `bias_wait_s`. The magnetometer is not used for heading (the arena's field is too weak and bent; project notes).
 The module's own roll/pitch/yaw are published untouched on /imu/module_rpy for comparison.
 
 Topics: /imu/data (sensor_msgs/Imu), /imu/mag (MagneticField), /imu/temperature (Temperature),
@@ -51,10 +52,11 @@ class ImuNode(Node):
         self.z_scale = float(self.declare_parameter("gyro_z_scale", float(cfg.get("gyro_z_scale", 1.0))).value)
         self.tau = float(self.declare_parameter("tilt_tau_s", 1.0).value)
         still_s = float(self.declare_parameter("bias_seconds", 2.0).value)
+        wait_s = float(self.declare_parameter("bias_wait_s", 20.0).value)
 
         self.imu = Gy95t(self.port).start()
         self.get_logger().info(f"GY-95T on {self.imu.port}")
-        self.bias = self._measure_bias(still_s)
+        self.bias = self._measure_bias(still_s, wait_s)
 
         self.pub = self.create_publisher(Imu, "imu/data", 50)
         self.pub_mag = self.create_publisher(MagneticField, "imu/mag", 10)
@@ -66,28 +68,36 @@ class ImuNode(Node):
         self.count = 0
         self.create_timer(0.005, self._poll)
 
-    def _measure_bias(self, seconds: float) -> tuple[float, float, float]:
-        """Gyro bias (rad/s, car axes) from `seconds` standing still; zero (and a warning) if the car moved."""
+    def _measure_bias(self, seconds: float, wait_s: float) -> tuple[float, float, float]:
+        """Gyro bias (rad/s, car axes) from the first `seconds` the car stands still within `wait_s`; zero (and a
+        warning) if it never does."""
         end = time.monotonic() + 5.0
         while self.imu.latest() is None and time.monotonic() < end:
             time.sleep(0.05)
         if self.imu.latest() is None:
             raise RuntimeError(f"the IMU sends nothing on {self.imu.port}")
-        rows, last, end = [], None, time.monotonic() + seconds
-        while time.monotonic() < end:
-            s = self.imu.latest()
-            if s is not None and s is not last:
-                rows.append(to_car(s.gyro_dps))
-                last = s
-            time.sleep(0.004)
-        n = len(rows)
-        mean = [sum(r[i] for r in rows) / n for i in range(3)]
-        std = max((sum((r[i] - mean[i]) ** 2 for r in rows) / n) ** 0.5 for i in range(3))
-        if std > 0.3:
-            self.get_logger().warn(f"the car moved while the gyro bias was measured (noise {std:.2f} deg/s): bias 0")
-            return 0.0, 0.0, 0.0
+        give_up, tries, std = time.monotonic() + max(wait_s, seconds), 0, float("nan")
+        while True:
+            rows, last, end = [], None, time.monotonic() + seconds
+            while time.monotonic() < end:
+                s = self.imu.latest()
+                if s is not None and s is not last:
+                    rows.append(to_car(s.gyro_dps))
+                    last = s
+                time.sleep(0.004)
+            tries += 1
+            n = len(rows)
+            if n >= 10:
+                mean = [sum(r[i] for r in rows) / n for i in range(3)]
+                std = max((sum((r[i] - mean[i]) ** 2 for r in rows) / n) ** 0.5 for i in range(3))
+                if std <= 0.3:
+                    break
+            if time.monotonic() + seconds > give_up:
+                self.get_logger().warn(f"the car never stood still for the gyro bias ({tries} tries, noise "
+                                       f"{std:.2f} deg/s): bias 0, the heading will drift")
+                return 0.0, 0.0, 0.0
         self.get_logger().info(f"gyro bias {mean[0]:+.3f} {mean[1]:+.3f} {mean[2]:+.3f} deg/s from {n} frames "
-                               f"(noise {std:.3f}); yaw starts at 0")
+                               f"(noise {std:.3f}, try {tries}); yaw starts at 0")
         return mean[0] * DEG, mean[1] * DEG, mean[2] * DEG
 
     def _poll(self) -> None:

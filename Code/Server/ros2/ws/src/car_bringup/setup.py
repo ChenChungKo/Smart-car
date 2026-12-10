@@ -27,7 +27,11 @@ setup(
             "ultrasonic_node = car_bringup.ultrasonic_node:main",
             "battery_node = car_bringup.battery_node:main",
             "usb_camera_node = car_bringup.usb_camera_node:main",
+            "csi_camera_node = car_bringup.csi_camera_node:main",
             "print_urdf = car_bringup.urdf:main",
+            "teleop_panel = car_bringup.teleop_panel:main",
+            "tag_localizer = car_bringup.tag_localizer_node:main",
+            "arena_map = car_bringup.arena_map_node:main",
         ],
     },
 )

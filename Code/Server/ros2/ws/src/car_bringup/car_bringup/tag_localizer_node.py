@@ -1,0 +1,223 @@
+"""Where the car is in the arena, from the wall tags a camera sees -> /tag_pose; and, until a filter does, map -> odom.
+
+The car's own localiser (aruco_localizer.py: detection on the raw and the rectified fisheye picture, one joint fit of
+every tag corner, the largest set of tags that agree) on the pictures of camera/<role>/image_raw. Where the camera is
+on the car comes from TF (base_footprint -> <role>_camera_optical; for the gimbal that follows /joint_states, the same
+pose as gimbal_mount.car_T_camera), so any pan works and the left/right cameras can be added. The latest TF is used:
+pictures are only taken with the gimbal settled, and /joint_states (10 Hz) is often older than the picture.
+
+Each camera is looked at `max_rate_hz` times a second at most (2: a 1280 x 960 CSI picture takes two detections, raw
+and rectified; three cameras at 5 a second took 1.5 cores), and subscribed best effort (the sensor-data QoS): pictures
+it has no time for are dropped instead of holding the cameras back.
+
+Skipped: pictures taken while the gimbal is still moving (`settle_s` after a pan or tilt change: the servo arrives
+later than the command) and while the car turns faster than `max_turn_dps` (smeared).
+
+/tag_pose (geometry_msgs/PoseWithCovarianceStamped, frame map = the arena: origin at the inside corner of the bottom and
+left walls, arena_map.json): base_footprint at the picture's time, one per picture; the same on /tag_pose/<camera>,
+one topic per camera (a filter can weigh each camera as its own measurement). 1 sigma as the car's tools take it:
+the gimbal by its nearest tag (patrol/sensing.py look_sigmas, measured: 2.4 cm within 0.5 m ... 12 cm at 1.0-1.2 m;
+heading 3-5 deg); the front and rear CSI cameras by the tag count and the nearest tag (pose_kalman.tag_noise x
+vio.VioFilter.TAG_SIGMA 0.5); larger while the car turns.
+
+map -> odom (`publish_tf`, until the Kalman filter of step 2 publishes it): from every pose within `snap_sigma_m`,
+map_T_odom = map_T_base(tag) x inverse(odom_T_base at the picture's time), worked out as soon as odom has reached
+that time (/odom's TF comes 30 times a second, often just after the picture); republished at 20 Hz.
+"""
+from __future__ import annotations
+
+import json
+import math
+
+import numpy as np
+import rclpy
+from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
+from rclpy.duration import Duration
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
+from sensor_msgs.msg import Image, Imu, JointState
+from tf2_ros import Buffer, TransformBroadcaster, TransformListener
+
+from car_bringup.car_server import CAR_DIR, car_nav
+from aruco_localizer import ArucoLocalizer      # Code/Server/aruco_localizer.py
+
+
+def look_sigmas(nearest_m: float) -> tuple[float, float]:
+    """(m, rad) of one gimbal look by its nearest tag: patrol/sensing.py look_sigmas (kept equal; that module's imports
+    are too heavy here)."""
+    return math.hypot(0.02, 0.10 * nearest_m ** 2), math.radians(math.hypot(3.0, 3.0 * nearest_m ** 2))
+
+
+def tag_sigmas(tag_count: int, nearest_m: float) -> tuple[float, float]:
+    """(m, rad) of a fixed camera's pose: pose_kalman.tag_noise x vio.VioFilter.TAG_SIGMA (kept equal)."""
+    far = nearest_m > 0.85 or tag_count < 2
+    sigma_xy = 0.03 if tag_count >= 2 and nearest_m <= 0.85 else (0.12 if far else 0.05)
+    sigma_yaw = math.radians(4.0 if tag_count >= 2 else 12.0)
+    return 0.5 * sigma_xy, 0.5 * sigma_yaw
+
+
+def matrix(t) -> np.ndarray:
+    """geometry_msgs Transform -> 4x4."""
+    q, p = t.rotation, t.translation
+    x, y, z, w = q.x, q.y, q.z, q.w
+    m = np.eye(4)
+    m[:3, :3] = [[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                 [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                 [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]]
+    m[:3, 3] = [p.x, p.y, p.z]
+    return m
+
+
+def planar(x: float, y: float, yaw: float) -> np.ndarray:
+    c, s = math.cos(yaw), math.sin(yaw)
+    return np.array([[c, -s, x], [s, c, y], [0.0, 0.0, 1.0]])
+
+
+class TagLocalizer(Node):
+    def __init__(self) -> None:
+        super().__init__("tag_localizer")
+        self.roles = list(self.declare_parameter("cameras", ["gimbal"]).value)
+        self.base = self.declare_parameter("base_frame", "base_footprint").value
+        self.odom_frame = self.declare_parameter("odom_frame", "odom").value
+        self.map_frame = self.declare_parameter("map_frame", "map").value
+        self.publish_tf = bool(self.declare_parameter("publish_tf", True).value)
+        self.snap_sigma = float(self.declare_parameter("snap_sigma_m", 0.06).value)
+        self.settle = float(self.declare_parameter("settle_s", 0.6).value)
+        self.max_turn = math.radians(float(self.declare_parameter("max_turn_dps", 30.0).value))
+        self.period = 1.0 / float(self.declare_parameter("max_rate_hz", 2.0).value)
+
+        arena = json.loads((CAR_DIR / "arena_map.json").read_text(encoding="utf-8"))
+        self.loc = ArucoLocalizer(arena, car_nav())
+        self.tf_buffer = Buffer(cache_time=Duration(seconds=10.0))
+        self.tf_listener = TransformListener(self.tf_buffer, self, spin_thread=True)   # TF arrives during a lookup
+        self.tf_out = TransformBroadcaster(self)
+        self.pub = self.create_publisher(PoseWithCovarianceStamped, "tag_pose", 10)
+        self.pub_cam = {r: self.create_publisher(PoseWithCovarianceStamped, f"tag_pose/{r}", 10) for r in self.roles}
+
+        self.joints: dict[str, float] = {}
+        self.joint_moved = -1e9          # s (ROS time) of the last gimbal pan/tilt change
+        self.gz = 0.0
+        self.last_done: dict[str, float] = {}
+        self.map_T_odom = None           # 3x3, planar
+        self.pending = None              # (picture time, map_T_base 3x3) waiting for odom at that time
+        self.count = self.used = 0
+        self.create_subscription(JointState, "joint_states", self._on_joints, 10)
+        self.create_subscription(Imu, "imu/data", lambda m: setattr(self, "gz", m.angular_velocity.z), 20)
+        for role in self.roles:
+            self.create_subscription(Image, f"camera/{role}/image_raw", lambda m, r=role: self._on_image(r, m),
+                                     qos_profile_sensor_data)
+        self.create_timer(0.05, self._republish)
+        self.create_timer(30.0, self._report)
+        self.get_logger().info(f"tags from {', '.join(self.roles)}; map -> odom {'on' if self.publish_tf else 'off'}")
+
+    def _now(self) -> float:
+        return self.get_clock().now().nanoseconds * 1e-9
+
+    def _on_joints(self, msg: JointState) -> None:
+        for name, pos in zip(msg.name, msg.position):
+            if name.startswith("gimbal_") and abs(self.joints.get(name, pos) - pos) > 1e-4:
+                self.joint_moved = Time.from_msg(msg.header.stamp).nanoseconds * 1e-9
+            self.joints[name] = pos
+
+    def _on_image(self, role: str, msg: Image) -> None:
+        t = Time.from_msg(msg.header.stamp)
+        ts = t.nanoseconds * 1e-9
+        if ts - self.last_done.get(role, -1e9) < self.period:
+            return
+        if role == "gimbal" and ts - self.joint_moved < self.settle:
+            return
+        if abs(self.gz) > self.max_turn:
+            return
+        try:
+            base_T_cam = matrix(self.tf_buffer.lookup_transform(self.base, msg.header.frame_id, Time()).transform)
+        except Exception as exc:  # noqa: BLE001 (tf2 lookup errors)
+            self.get_logger().warn(f"no TF {self.base} -> {msg.header.frame_id}: {exc}", throttle_duration_sec=5.0)
+            return
+        self.last_done[role] = ts
+        self.count += 1
+        if role not in self.loc.base_kd:
+            self.loc.kd(role, msg.width, msg.height)       # calibration_patterns/captures/<role>
+        self.loc.cam_T_car[role] = np.linalg.inv(base_T_cam)
+        frame = np.frombuffer(bytes(msg.data), np.uint8).reshape(msg.height, msg.width, -1)
+        if msg.encoding == "rgb8":
+            frame = frame[..., ::-1]
+        fixes = [f for f in self.loc.observe(role, frame)[0] if f.usable]
+        joint = self.loc.fuse(fixes, ts) if fixes else None
+        if joint is None:
+            return
+        self.used += 1
+        nearest = min(f.distance for f in joint.fixes)
+        if role == "gimbal":
+            sxy, syaw = look_sigmas(nearest)
+        else:
+            sxy, syaw = tag_sigmas(len({f.tag_id for f in joint.fixes}), nearest)
+        blur = 1.0 + math.degrees(abs(self.gz)) / 10.0
+        sxy, syaw = sxy * blur, syaw * blur
+
+        out = PoseWithCovarianceStamped()
+        out.header.stamp, out.header.frame_id = msg.header.stamp, self.map_frame
+        p = out.pose.pose
+        p.position.x, p.position.y = joint.x, joint.y
+        p.orientation.z, p.orientation.w = math.sin(joint.yaw / 2), math.cos(joint.yaw / 2)
+        cov = [0.0] * 36
+        cov[0] = cov[7] = sxy * sxy
+        # z, roll, pitch are not measured: 0, as 2D localisers do (amcl_pose); a huge value fills rviz2 with its ellipsoid
+        cov[35] = syaw * syaw
+        out.pose.covariance = cov
+        self.pub.publish(out)
+        self.pub_cam[role].publish(out)
+
+        if self.publish_tf and sxy <= self.snap_sigma:
+            self.pending = (t, planar(joint.x, joint.y, joint.yaw))
+            self._snap()
+
+    def _snap(self) -> None:
+        """map -> odom from the pending tag pose, once odom reaches its time (dropped after 1 s)."""
+        if self.pending is None:
+            return
+        t, map_T_base = self.pending
+        if not self.tf_buffer.can_transform(self.odom_frame, self.base, t):
+            if (self.get_clock().now() - t).nanoseconds > 1e9:
+                self.pending = None
+                self.get_logger().warn("no odom at a picture's time for 1 s: map -> odom not moved",
+                                       throttle_duration_sec=10.0)
+            return
+        ob = self.tf_buffer.lookup_transform(self.odom_frame, self.base, t).transform
+        yaw_ob = 2.0 * math.atan2(ob.rotation.z, ob.rotation.w)
+        self.map_T_odom = map_T_base @ np.linalg.inv(planar(ob.translation.x, ob.translation.y, yaw_ob))
+        self.pending = None
+
+    def _republish(self) -> None:
+        self._snap()
+        if not self.publish_tf or self.map_T_odom is None:
+            return
+        m = self.map_T_odom
+        yaw = math.atan2(m[1, 0], m[0, 0])
+        tf = TransformStamped()
+        tf.header.stamp = self.get_clock().now().to_msg()
+        tf.header.frame_id, tf.child_frame_id = self.map_frame, self.odom_frame
+        tf.transform.translation.x, tf.transform.translation.y = float(m[0, 2]), float(m[1, 2])
+        tf.transform.rotation.z, tf.transform.rotation.w = math.sin(yaw / 2), math.cos(yaw / 2)
+        self.tf_out.sendTransform(tf)
+
+    def _report(self) -> None:
+        self.get_logger().info(f"last 30 s: {self.count} pictures looked at, {self.used} with a pose")
+        self.count = self.used = 0
+
+
+def main() -> None:
+    rclpy.init()
+    node = TagLocalizer()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()

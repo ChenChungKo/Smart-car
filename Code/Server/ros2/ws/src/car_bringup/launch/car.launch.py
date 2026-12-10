@@ -7,7 +7,12 @@
 Arguments:
   armed    false | true   wheels and gimbal (false: they only report what they would do)
   cameras  none | gimbal | left | right, comma separated (default gimbal). Never all three USB cameras at once.
-  rviz     true | false   open rviz2 on the desktop
+  csi      none | front | rear, comma separated (default front,rear): the CSI cameras, through tools/csi_bridge.py on
+           the Pi (ros2/run.sh starts it). The car's tools use the gimbal camera with both CSI cameras, never the side
+           USB cameras with them.
+  rviz     true | false   open rviz2 on the desktop (fixed frame map: the arena)
+  localize true | false   tag_localizer: the car's place in the arena from the gimbal camera's tags (map -> odom)
+  map      latest | <path to map.yaml> | ""   the map arena_map shows (latest: the newest explore_map map; "": walls)
 While this runs, the car's own tools (mapping, ramp laps, the car IMU window in direct mode) must not open the same
 hardware.
 """
@@ -27,8 +32,17 @@ def _cameras(context):
              if r.strip() and r.strip() != "none"]
     if len(roles) > 2:
         raise RuntimeError("at most two USB cameras at once (the gimbal camera plus one): the USB bus drops")
-    return [Node(package="car_bringup", executable="usb_camera_node", name=f"{role}_camera",
-                 parameters=[{"role": role}], output="screen") for role in roles]
+    csi = [r.strip() for r in LaunchConfiguration("csi").perform(context).split(",")
+           if r.strip() and r.strip() != "none"]
+    nodes = [Node(package="car_bringup", executable="usb_camera_node", name=f"{role}_camera",
+                  parameters=[{"role": role}], output="screen") for role in roles]
+    nodes += [Node(package="car_bringup", executable="csi_camera_node", name=f"{role}_camera",
+                   parameters=[{"role": role}], output="screen") for role in csi]
+    tags = [r for r in ("gimbal", "front", "rear") if r in roles + csi]
+    if tags and LaunchConfiguration("localize").perform(context) == "true":
+        nodes.append(Node(package="car_bringup", executable="tag_localizer", output="screen",
+                          parameters=[{"cameras": tags}]))
+    return nodes
 
 
 def generate_launch_description() -> LaunchDescription:
@@ -36,7 +50,10 @@ def generate_launch_description() -> LaunchDescription:
     return LaunchDescription([
         DeclareLaunchArgument("armed", default_value="false"),
         DeclareLaunchArgument("cameras", default_value="gimbal"),
+        DeclareLaunchArgument("csi", default_value="front,rear"),
         DeclareLaunchArgument("rviz", default_value="true"),
+        DeclareLaunchArgument("localize", default_value="true"),
+        DeclareLaunchArgument("map", default_value="latest"),
         Node(package="robot_state_publisher", executable="robot_state_publisher",
              parameters=[{"robot_description": build()}], output="screen"),
         Node(package="car_bringup", executable="imu_node", output="screen"),
@@ -46,6 +63,8 @@ def generate_launch_description() -> LaunchDescription:
         Node(package="car_bringup", executable="base_node", parameters=[{"armed": armed}], output="screen"),
         Node(package="car_bringup", executable="odom_node", output="screen"),
         OpaqueFunction(function=_cameras),
+        Node(package="car_bringup", executable="arena_map", parameters=[{"map_yaml": LaunchConfiguration("map")}],
+             output="screen"),
         Node(package="rviz2", executable="rviz2", output="log",
              arguments=["-d", PathJoinSubstitution([FindPackageShare("car_bringup"), "rviz", "car.rviz"])],
              condition=IfCondition(LaunchConfiguration("rviz"))),

@@ -5,7 +5,10 @@ The car has no wheel encoders, so this is dead reckoning, the same as the car's 
     commanded turn rate;
   - distance: /base/cmd_applied times how much faster than car_nav.json the car drives on this battery
     (tools/explore_map.py speed_scale, from /battery).
-It drifts: drives are off by a few percent (more at the first ~0.2 s of a drive, the start loss, not modelled here).
+  - start loss: every start forward or back (from standing, or turning the other way) the first `start_loss_m`
+    (1.2 cm, tools/explore_map.py START_LOSS_M) is not driven: the wheels take that long to get going.
+It drifts: drives are off by a few percent; the speed model was fitted at full drive power (~0.2 m/s), so slower
+commands are off by more.
 Something that sees the arena (tags now, the lidar later) has to correct it, through map -> odom.
 """
 from __future__ import annotations
@@ -24,6 +27,7 @@ from tf2_ros import TransformBroadcaster
 # tools/explore_map.py: SPEED_AT_V, SPEED_LIMITS and speed_scale() (kept equal; that tool's imports are too heavy here).
 SPEED_AT_V = (7.4, 1.148, 0.145)      # V, scale there, more per V
 SPEED_LIMITS = (0.95, 1.25)
+START_LOSS_M = 0.012
 
 
 def speed_scale(volts: float | None) -> float:
@@ -45,6 +49,9 @@ class OdomNode(Node):
         self.publish_tf = bool(self.declare_parameter("publish_tf", True).value)
         self.x = self.y = self.yaw = 0.0
         self.dist = 0.0                               # metres driven, for the covariance
+        self.start_loss = float(self.declare_parameter("start_loss_m", START_LOSS_M).value)
+        self.loss_left = 0.0                          # of this start's loss, still to take off
+        self.way = 0                                  # -1 back, 0 standing, +1 forward
         self.imu_yaw0 = None
         self.imu_yaw = None
         self.imu_t = None
@@ -83,10 +90,19 @@ class OdomNode(Node):
             self.imu_yaw0 = None                      # re-anchor when it comes back
             self.yaw = math.atan2(math.sin(self.yaw + wz * dt), math.cos(self.yaw + wz * dt))
         k = speed_scale(self.volts)
+        way = 0 if abs(vx) < 1e-4 else (1 if vx > 0 else -1)
+        if way != 0 and way != self.way:
+            self.loss_left = self.start_loss          # a new start forward or back
+        self.way = way
+        fwd = vx * k * dt                             # m along the car's x this tick
+        take = min(abs(fwd), self.loss_left)
+        self.loss_left -= take
+        fwd -= math.copysign(take, fwd)
+        side = vy * k * dt
         c, s = math.cos(self.yaw), math.sin(self.yaw)
-        self.x += (vx * c - vy * s) * k * dt
-        self.y += (vx * s + vy * c) * k * dt
-        self.dist += math.hypot(vx, vy) * k * dt
+        self.x += fwd * c - side * s
+        self.y += fwd * s + side * c
+        self.dist += math.hypot(fwd, side)
 
         stamp = self.get_clock().now().to_msg()
         odom = Odometry()

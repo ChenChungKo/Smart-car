@@ -26,8 +26,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-numpy \
         v4l-utils \
         python3-colcon-common-extensions \
+        python3-pip \
         git \
     && rm -rf /var/lib/apt/lists/*
+
+# The car's tag localiser (aruco_localizer.py) uses cv2.aruco.ArucoDetector (OpenCV 4.7+); Ubuntu 24.04 has 4.6. The same
+# OpenCV as on the Pi (4.10), over the apt one; --no-deps keeps the apt numpy that cv_bridge was built with.
+RUN pip3 install --no-cache-dir --break-system-packages --no-deps opencv-python-headless==4.10.0.84
 
 # The car's own code (Code/Server) is mounted at /car by run.sh; the nodes import it from there.
 ENV CAR_SERVER_DIR=/car \

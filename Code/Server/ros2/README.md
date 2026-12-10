@@ -19,6 +19,8 @@ cd ~/Freenove_4WD_Smart_Car_Kit_for_Raspberry_Pi/Code/Server/ros2
 ```
 - `armed`：`false`（預設，輪子和雲台不動，只顯示「會送出的指令」）或 `true`
 - `cameras`：`none`、`gimbal`、`left`、`right`，用逗號分隔，預設 `gimbal`；**最多兩支，不要三支 USB 全開**
+- `csi`：`none`、`front`、`rear`，預設 `front,rear`。容器打不開 CSI 相機（要 Pi 的 libcamera），`run.sh` 會在主機上自動啟動
+  `tools/csi_bridge.py`，launch 結束時一起關掉（記錄在 /tmp/car_csi_bridge.log）。原本工具的組合是「雲台 + 兩支 CSI」，側邊 USB 不開。
 - `rviz`：`true`（預設）或 `false`
 
 ### 鍵盤遙控（另開一個終端機，整台車要用 `armed:=true` 啟動）
@@ -42,21 +44,31 @@ cd ~/Freenove_4WD_Smart_Car_Kit_for_Raspberry_Pi/Code/Server/ros2
 | 節點 | 硬體 / 沿用的程式 | 發布 | 訂閱 |
 |---|---|---|---|
 | imu_node | GY-95T / imu.py | `/imu/data`、`/imu/mag`、`/imu/temperature`、`/imu/module_rpy`（模組自己算的角度，弧度） | |
-| base_node | 4 個馬達 / motor.py + patrol/drive.py 的 Wheels | `/base/cmd_applied`、`/base/wheel_pwm` | `/cmd_vel` |
-| odom_node | （計算）指令 × 電池對應車速 + IMU 航向 | `/odom`、TF odom→base_footprint | `/base/cmd_applied`、`/imu/data`、`/battery` |
+| base_node | 4 個馬達 / motor.py + patrol/drive.py 的 Wheels；轉速用陀螺儀回授 | `/base/cmd_applied`、`/base/wheel_pwm` | `/cmd_vel`、`/imu/data` |
+| odom_node | （計算）指令 × 電池對應車速 − 起步損失 1.2 cm + IMU 航向 | `/odom`、TF odom→base_footprint | `/base/cmd_applied`、`/imu/data`、`/battery` |
 | gimbal_node | 雲台伺服 / servo.py | `/joint_states`（雲台相機實際轉角＝指令 × gimbal_tags 左右比例；超音波轉角＝指令） | `/gimbal/pan_deg`（+ 左）、`/gimbal/tilt_deg`（+ 上） |
 | ultrasonic_node | 超音波 / ultrasonic.py | `/ultrasonic` | |
 | battery_node | 電池電壓 / adc.py | `/battery` | |
 | usb_camera_node | USB 相機 / foot_cam.py（錯位畫格用 camera_panel.is_torn 濾掉） | `/camera/<gimbal|left|right>/image_raw`、`/camera/<…>/camera_info`（魚眼 equidistant，calibration_patterns 的 K、D） | |
+| csi_camera_node | 車頭/車尾 CSI 相機 / 主機上的 tools/csi_bridge.py（aruco_localizer.CsiGrabber，1280×960）經 /dev/shm（csi_shm.py） | `/camera/<front|rear>/image_raw`、`/camera/<…>/camera_info`（每秒 5 張） | |
+| tag_localizer | 牆上標籤 / aruco_localizer.py（雲台、車頭、車尾相機；雲台靜止時的畫面；每支每秒最多 2 張） | `/tag_pose`（map 座標，附誤差）、TF map→odom | `/camera/<gimbal|front|rear>/image_raw`、`/joint_states`、`/imu/data`、TF |
+| arena_map | arena_map.json + 建圖工具存的 map.yaml/map.pgm | `/map`、`/arena_markers`（牆、標籤、起點） | |
 | robot_state_publisher | 車子模型：由 car_nav.json 的安裝位置產生（car_bringup/urdf.py） | `/tf`、`/robot_description` | `/joint_states` |
 
 座標：x 朝前、y 朝左、z 朝上；`base_footprint` 在車子中心正下方的地面。
+`map` = 場地：原點在左下角兩面牆的內側交點（arena_map.json），x 沿下方藍牆、y 沿左邊灰牆。launch 參數 `localize:=false` 關掉標籤定位，`map:=<map.yaml>` 換地圖（預設最新一張建圖，`map:=""` 只畫牆）。
+12/10 實車：車停場地中央，雲台 7 個角度的 `/tag_pose` 和主機原本程式差 0–1.5 cm；角度之間差 6–10 cm（誤差模型 1 sigma 約 5 cm）。
+map→odom 目前由 tag_localizer 直接套用（誤差 ≤ 6 cm 的定位）；之後改由卡爾曼濾波器（robot_localization）發布。
 
 ## 還沒做 / 要注意
 - 光達：到貨後加 sllidar_ros2（`ws/src/sllidar_ros2` 已編譯好，C1 用 `serial_port:=/dev/ttyAMA0`）。
-- CSI 相機（車頭、車尾）：容器裡沒有 Pi 的 libcamera，之後再處理。
-- `/odom` 沒有輪子編碼器，是推算的，會累積誤差（沒有算起步損失；共變異數隨距離加大：1 cm + 5 %）；之後由標籤或光達修正。
-- 雲台 `tilt_deg` 的方向（tilt_sign）還沒在實車確認。
+- `/odom` 沒有輪子編碼器，是推算的，會累積誤差（共變異數隨距離加大：1 cm + 5 %）；之後由標籤或光達修正。
+  12/10 實車：0.1、0.2 m/s 各前進後退 1 秒，和標籤量的距離差 −0.2 ~ +2.8 cm。
+- 雲台方向 12/10 用畫面平移確認：pan + 向左、tilt + 抬頭（tilt_sign = 1）。tilt 回 0 時會差約 1°（伺服齒隙）。
+- 轉速回授（base_node）：原地轉直接修 PWM（PI），並學一個整體偏移量（電壓會讓轉彎曲線整體平移）；移動時 wz = 0 會保持航向。
+  12/10 實車 8.0 V：要求 43° 轉 43–45°、57° 轉 64°（起步那一下會多轉）；直行偏航 ≤ 1.6°。`rate_feedback:=false` 回到開迴路。
+- imu_node 量陀螺儀偏差時會等車子靜止（啟動時雲台回中會晃車），最多等 20 秒。
 - 超音波的高度（urdf.py 的 SONIC_Z = 0.09 m）是估的，沒有量過。
 - 例外（刻意保留）：`/gimbal/*_deg` 用「度」方便手動下指令；`/cmd_vel` 用 Twist（Jazzy 的 teleop 預設）；`/base/wheel_pwm` 用 Int32MultiArray。
+- 容器裡的 OpenCV 是 pip 的 4.10（和 Pi 主機同版本；Ubuntu 的 4.6 沒有 ArucoDetector）。
 - 修改 Dockerfile 後要 `./build.sh`；修改節點程式（Python）不用重新編譯；新增檔案或 launch 後在容器裡 `cd /ws && colcon build --symlink-install`。

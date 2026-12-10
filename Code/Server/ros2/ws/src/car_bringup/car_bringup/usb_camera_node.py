@@ -28,6 +28,26 @@ from car_bringup.car_server import CAR_DIR, camera_hardware
 CALIB_W, CALIB_H = 640, 480                    # the size the intrinsics were calibrated at
 
 
+def load_fisheye(role: str):
+    """(K, D) of calibration_patterns/captures/<role> (at CALIB_W x CALIB_H), as aruco_localizer.py reads them."""
+    folder = CAR_DIR / "calibration_patterns" / "captures" / role
+    return (np.load(folder / "camera_0_K.npy").astype(np.float64),
+            np.load(folder / "camera_0_D.npy").astype(np.float64).ravel()[:4])
+
+
+def fisheye_info(K: np.ndarray, D: np.ndarray, header, width: int, height: int) -> CameraInfo:
+    """CameraInfo for a frame of this size: K scaled from the calibration size, OpenCV fisheye = "equidistant"."""
+    k = np.diag([width / CALIB_W, height / CALIB_H, 1.0]) @ K
+    info = CameraInfo()
+    info.header, info.width, info.height = header, width, height
+    info.distortion_model = "equidistant"
+    info.d = [float(v) for v in D]
+    info.k = [float(v) for v in k.ravel()]
+    info.r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    info.p = [float(v) for v in (k[0, 0], 0.0, k[0, 2], 0.0, 0.0, k[1, 1], k[1, 2], 0.0, 0.0, 0.0, 1.0, 0.0)]
+    return info
+
+
 class UsbCameraNode(Node):
     def __init__(self) -> None:
         super().__init__("usb_camera_node")
@@ -53,10 +73,8 @@ class UsbCameraNode(Node):
         self.frame_id = f"{self.role}_camera_optical"
         self.pub = self.create_publisher(Image, f"camera/{self.role}/image_raw", 2)
         self.pub_info = self.create_publisher(CameraInfo, f"camera/{self.role}/camera_info", 2)
-        folder = CAR_DIR / "calibration_patterns" / "captures" / self.role
         try:
-            self.K = np.load(folder / "camera_0_K.npy").astype(np.float64)
-            self.D = np.load(folder / "camera_0_D.npy").astype(np.float64).ravel()[:4]
+            self.K, self.D = load_fisheye(self.role)
         except OSError as exc:
             self.get_logger().warn(f"no calibration for {self.role} ({exc}): no camera_info")
             self.K = None
@@ -79,19 +97,7 @@ class UsbCameraNode(Node):
         msg.header.frame_id = self.frame_id
         self.pub.publish(msg)
         if self.K is not None:
-            self.pub_info.publish(self._info(msg.header, frame.shape[1], frame.shape[0]))
-
-    def _info(self, header, width: int, height: int) -> CameraInfo:
-        k = np.diag([width / CALIB_W, height / CALIB_H, 1.0]) @ self.K
-        info = CameraInfo()
-        info.header, info.width, info.height = header, width, height
-        info.distortion_model = "equidistant"
-        info.d = [float(v) for v in self.D]
-        info.k = [float(v) for v in k.ravel()]
-        info.r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
-        info.p = [k[0, 0], 0.0, k[0, 2], 0.0, 0.0, k[1, 1], k[1, 2], 0.0, 0.0, 0.0, 1.0, 0.0]
-        info.p = [float(v) for v in info.p]
-        return info
+            self.pub_info.publish(fisheye_info(self.K, self.D, msg.header, frame.shape[1], frame.shape[0]))
 
     def _report(self) -> None:
         if self.feed.error:

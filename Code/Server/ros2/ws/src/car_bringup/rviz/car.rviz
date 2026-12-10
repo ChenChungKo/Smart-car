@@ -13,6 +13,33 @@ Visualization Manager:
       Plane Cell Count: 30
       Color: 160; 160; 164
       Reference Frame: <Fixed Frame>
+    - Class: rviz_default_plugins/Map
+      Name: Map
+      Enabled: true
+      Topic:
+        Value: /map
+        Durability Policy: Transient Local
+      Alpha: 0.7
+      Color Scheme: map
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Arena
+      Enabled: true
+      Topic:
+        Value: /arena_markers
+        Durability Policy: Transient Local
+    - Class: rviz_default_plugins/PoseWithCovariance
+      Name: Tag pose
+      Enabled: true
+      Topic:
+        Value: /tag_pose
+      Shape: Arrow
+      Color: 255; 40; 200
+      Shaft Length: 0.1
+      Shaft Radius: 0.006
+      Head Length: 0.03
+      Head Radius: 0.015
+      Covariance:
+        Value: true
     - Class: rviz_default_plugins/RobotModel
       Name: Car
       Enabled: true
@@ -28,6 +55,56 @@ Visualization Manager:
       Show Axes: true
       Show Arrows: false
       Marker Scale: 0.15
+      Frames:
+        All Enabled: false
+        map:
+          Value: false
+        odom:
+          Value: false
+        base_footprint:
+          Value: false
+        base_link:
+          Value: true
+        body:
+          Value: false
+        imu_link:
+          Value: false
+        wheel_lf:
+          Value: false
+        wheel_lr:
+          Value: false
+        wheel_rf:
+          Value: false
+        wheel_rr:
+          Value: false
+        front_camera_link:
+          Value: false
+        front_camera_optical:
+          Value: false
+        rear_camera_link:
+          Value: false
+        rear_camera_optical:
+          Value: false
+        left_camera_link:
+          Value: false
+        left_camera_optical:
+          Value: false
+        right_camera_link:
+          Value: false
+        right_camera_optical:
+          Value: false
+        gimbal_camera_link:
+          Value: false
+        gimbal_camera_optical:
+          Value: false
+        gimbal_pan_link:
+          Value: false
+        gimbal_tilt_link:
+          Value: false
+        sonic_pan_link:
+          Value: false
+        sonic_link:
+          Value: false
     - Class: rviz_default_plugins/Odometry
       Name: Odom
       Enabled: true
@@ -75,7 +152,7 @@ Visualization Manager:
       Topic:
         Value: /camera/gimbal/image_raw
   Global Options:
-    Fixed Frame: odom
+    Fixed Frame: map
     Background Color: 48; 48; 48
     Frame Rate: 15
   Tools:
@@ -86,14 +163,14 @@ Visualization Manager:
     Current:
       Class: rviz_default_plugins/Orbit
       Name: Current View
-      Distance: 1.0
+      Distance: 2.4
       Focal Point:
-        X: 0
-        Y: 0
-        Z: 0.05
-      Pitch: 0.6
-      Yaw: 3.6
-      Target Frame: base_footprint
+        X: 0.7
+        Y: 0.7
+        Z: 0
+      Pitch: 0.9
+      Yaw: 4.4
+      Target Frame: map
 Window Geometry:
   Width: 1200
   Height: 800

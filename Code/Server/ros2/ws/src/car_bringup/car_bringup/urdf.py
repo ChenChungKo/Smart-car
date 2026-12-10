@@ -57,7 +57,7 @@ def build() -> str:
              '<link name="base_footprint"/>',
              '<link name="base_link"/>', _fixed("base_link", "base_footprint", (0, 0, 0)).replace(
                  '<joint name="base_link_joint"', '<joint name="base_joint"'),
-             _box_link("body", (length, width, BODY_Z[1] - BODY_Z[0]), rgba="0.85 0.3 0.3 0.8"),
+             _box_link("body", (length, width, BODY_Z[1] - BODY_Z[0]), rgba="0.85 0.3 0.3 1"),
              _fixed("body", "base_link", (0.0, 0.0, (BODY_Z[0] + BODY_Z[1]) / 2))]
     for name, x, y in (("wheel_lf", 1, 1), ("wheel_lr", -1, 1), ("wheel_rf", 1, -1), ("wheel_rr", -1, -1)):
         parts.append(f'<link name="{name}"><visual><origin rpy="{math.pi / 2} 0 0"/><geometry>'
