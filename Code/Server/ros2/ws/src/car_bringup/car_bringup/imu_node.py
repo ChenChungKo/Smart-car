@@ -9,6 +9,12 @@ imu.gyro_z_scale. The bias waits for the car to stand still: at launch the gimba
 car, so `bias_seconds` windows are tried until one is quiet, for up to `bias_wait_s`. The magnetometer is not used for heading (the arena's field is too weak and bent; project notes).
 The module's own roll/pitch/yaw are published untouched on /imu/module_rpy for comparison.
 
+Tilt (`tilt_tf`, the launch turns it on): TF base_footprint -> base_link turns by roll and pitch (REP 105: the
+footprint is the car's place on the floor, base_link the body), so the car, its cameras and the ultrasonic tip in
+rviz2 as the real car does (lifted by hand, on the ramp), and the tag fit uses the cameras as they really point. Level
+is how the car stands at start, measured with the gyro bias (the module is not mounted exactly level, and the cameras
+were calibrated with the car on the floor); a start tilted more than `level_max_deg` is not taken as level (0 then).
+
 Topics: /imu/data (sensor_msgs/Imu), /imu/mag (MagneticField), /imu/temperature (Temperature),
         /imu/module_rpy (geometry_msgs/Vector3Stamped, rad: x roll, y pitch, z yaw, the module's own axes).
 """
@@ -18,11 +24,12 @@ import math
 import time
 
 import rclpy
-from geometry_msgs.msg import Vector3Stamped
+from geometry_msgs.msg import TransformStamped, Vector3Stamped
 from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from sensor_msgs.msg import Imu, MagneticField, Temperature
+from tf2_ros import TransformBroadcaster
 
 from car_bringup.car_server import car_nav
 from imu import G, Gy95t   # Code/Server/imu.py
@@ -53,6 +60,11 @@ class ImuNode(Node):
         self.tau = float(self.declare_parameter("tilt_tau_s", 1.0).value)
         still_s = float(self.declare_parameter("bias_seconds", 2.0).value)
         wait_s = float(self.declare_parameter("bias_wait_s", 20.0).value)
+        self.tilt_tf = bool(self.declare_parameter("tilt_tf", False).value)
+        self.footprint = self.declare_parameter("footprint_frame", "base_footprint").value
+        self.base = self.declare_parameter("base_frame", "base_link").value
+        self.level_max = math.radians(float(self.declare_parameter("level_max_deg", 3.0).value))
+        self.level = (0.0, 0.0)                       # roll, pitch (rad) of the car standing level
 
         self.imu = Gy95t(self.port).start()
         self.get_logger().info(f"GY-95T on {self.imu.port}")
@@ -62,6 +74,7 @@ class ImuNode(Node):
         self.pub_mag = self.create_publisher(MagneticField, "imu/mag", 10)
         self.pub_temp = self.create_publisher(Temperature, "imu/temperature", 2)
         self.pub_rpy = self.create_publisher(Vector3Stamped, "imu/module_rpy", 10)
+        self.tf = TransformBroadcaster(self) if self.tilt_tf else None
         self.roll = self.pitch = self.yaw = 0.0
         self.last = None
         self.last_t = None
@@ -78,11 +91,12 @@ class ImuNode(Node):
             raise RuntimeError(f"the IMU sends nothing on {self.imu.port}")
         give_up, tries, std = time.monotonic() + max(wait_s, seconds), 0, float("nan")
         while True:
-            rows, last, end = [], None, time.monotonic() + seconds
+            rows, accs, last, end = [], [], None, time.monotonic() + seconds
             while time.monotonic() < end:
                 s = self.imu.latest()
                 if s is not None and s is not last:
                     rows.append(to_car(s.gyro_dps))
+                    accs.append(to_car(s.acc_g))
                     last = s
                 time.sleep(0.004)
             tries += 1
@@ -98,6 +112,14 @@ class ImuNode(Node):
                 return 0.0, 0.0, 0.0
         self.get_logger().info(f"gyro bias {mean[0]:+.3f} {mean[1]:+.3f} {mean[2]:+.3f} deg/s from {n} frames "
                                f"(noise {std:.3f}, try {tries}); yaw starts at 0")
+        ax, ay, az = (sum(a[i] for a in accs) / len(accs) for i in range(3))
+        roll0, pitch0 = math.atan2(ay, az), math.atan2(-ax, math.hypot(ay, az))
+        if max(abs(roll0), abs(pitch0)) <= self.level_max:
+            self.level = (roll0, pitch0)
+            self.get_logger().info(f"level: roll {math.degrees(roll0):+.2f} pitch {math.degrees(pitch0):+.2f} deg")
+        else:
+            self.get_logger().warn(f"the car started tilted (roll {math.degrees(roll0):+.1f} pitch "
+                                   f"{math.degrees(pitch0):+.1f} deg): level taken as 0")
         return mean[0] * DEG, mean[1] * DEG, mean[2] * DEG
 
     def _poll(self) -> None:
@@ -133,6 +155,12 @@ class ImuNode(Node):
         msg.linear_acceleration.x, msg.linear_acceleration.y, msg.linear_acceleration.z = ax, ay, az
         msg.linear_acceleration_covariance = [0.01, 0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 0.0, 0.01]
         self.pub.publish(msg)
+        if self.tf is not None:
+            t = TransformStamped()
+            t.header.stamp, t.header.frame_id, t.child_frame_id = stamp, self.footprint, self.base
+            q = quaternion(self.roll - self.level[0], self.pitch - self.level[1], 0.0)
+            t.transform.rotation.x, t.transform.rotation.y, t.transform.rotation.z, t.transform.rotation.w = q
+            self.tf.sendTransform(t)
 
         self.count += 1
         if self.count % 5 == 0:                       # ~10 Hz for the slower ones

@@ -11,8 +11,12 @@ Arguments:
            the Pi (ros2/run.sh starts it). The car's tools use the gimbal camera with both CSI cameras, never the side
            USB cameras with them.
   rviz     true | false   open rviz2 on the desktop (fixed frame map: the arena)
-  localize true | false   tag_localizer: the car's place in the arena from the gimbal camera's tags (map -> odom)
+  localize true | false   tag_localizer: the car's place in the arena from the tags the gimbal and CSI cameras see
+  ekf      true | false   the Kalman filter (robot_localization, car_bringup/ekf_params.py) weighs odometry, the gyro
+           and the tag poses into map -> odom; false: tag_localizer moves map -> odom to each good tag pose itself
   map      latest | <path to map.yaml> | ""   the map arena_map shows (latest: the newest explore_map map; "": walls)
+  tilt     true | false   the car's roll and pitch from the IMU turn base_link on base_footprint (the car tips in rviz2,
+           the cameras point as they really do); false: base_link is fixed flat on base_footprint
 While this runs, the car's own tools (mapping, ramp laps, the car IMU window in direct mode) must not open the same
 hardware.
 """
@@ -24,7 +28,15 @@ from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 from launch.substitutions import PathJoinSubstitution
 
+from car_bringup.ekf_params import ekf_parameters
 from car_bringup.urdf import build
+
+
+def _model(context):
+    tilt = LaunchConfiguration("tilt").perform(context) == "true"
+    return [Node(package="robot_state_publisher", executable="robot_state_publisher",
+                 parameters=[{"robot_description": build(tilt)}], output="screen"),
+            Node(package="car_bringup", executable="imu_node", parameters=[{"tilt_tf": tilt}], output="screen")]
 
 
 def _cameras(context):
@@ -40,8 +52,12 @@ def _cameras(context):
                    parameters=[{"role": role}], output="screen") for role in csi]
     tags = [r for r in ("gimbal", "front", "rear") if r in roles + csi]
     if tags and LaunchConfiguration("localize").perform(context) == "true":
+        ekf = LaunchConfiguration("ekf").perform(context) == "true"
         nodes.append(Node(package="car_bringup", executable="tag_localizer", output="screen",
-                          parameters=[{"cameras": tags}]))
+                          parameters=[{"cameras": tags, "publish_tf": not ekf}]))
+        if ekf:
+            nodes.append(Node(package="robot_localization", executable="ekf_node", name="ekf_filter_node",
+                              output="screen", parameters=[ekf_parameters(tags)]))
     return nodes
 
 
@@ -53,10 +69,10 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument("csi", default_value="front,rear"),
         DeclareLaunchArgument("rviz", default_value="true"),
         DeclareLaunchArgument("localize", default_value="true"),
+        DeclareLaunchArgument("ekf", default_value="true"),
         DeclareLaunchArgument("map", default_value="latest"),
-        Node(package="robot_state_publisher", executable="robot_state_publisher",
-             parameters=[{"robot_description": build()}], output="screen"),
-        Node(package="car_bringup", executable="imu_node", output="screen"),
+        DeclareLaunchArgument("tilt", default_value="true"),
+        OpaqueFunction(function=_model),
         Node(package="car_bringup", executable="battery_node", output="screen"),
         Node(package="car_bringup", executable="ultrasonic_node", output="screen"),
         Node(package="car_bringup", executable="gimbal_node", parameters=[{"armed": armed}], output="screen"),

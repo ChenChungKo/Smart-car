@@ -2,7 +2,8 @@
 follows).
 
 Frames (REP 103/105: x forward, y left, z up; base_footprint on the floor under the car's centre):
-  base_footprint -> base_link (the same point) -> body visual
+  base_footprint -> base_link (the same point; tilt=True leaves this joint out: imu_node turns base_link by the
+                   car's roll and pitch, and base_link is the URDF's root) -> body visual
   imu_link            the GY-95T, ~2.6 cm ahead of centre, ~11.5 cm up (project notes); imu_node already turns its
                       data into the car's axes, so no rotation here
   front/rear/left/right_camera_link   camera_mounts x, y, z, yaw, pitch (pitch_deg + = looking down)
@@ -50,14 +51,14 @@ def _camera(name: str, parent: str, xyz, yaw_deg: float, pitch_deg: float) -> li
             _fixed(f"{name}_camera_optical", link, (0.0, 0.0, 0.0), (-math.pi / 2, 0.0, -math.pi / 2))]
 
 
-def build() -> str:
+def build(tilt: bool = False) -> str:
     cfg = car_nav()
     length, width = cfg["body_m"]
-    parts = ['<?xml version="1.0"?>', '<robot name="freenove_4wd">',
-             '<link name="base_footprint"/>',
-             '<link name="base_link"/>', _fixed("base_link", "base_footprint", (0, 0, 0)).replace(
-                 '<joint name="base_link_joint"', '<joint name="base_joint"'),
-             _box_link("body", (length, width, BODY_Z[1] - BODY_Z[0]), rgba="0.85 0.3 0.3 1"),
+    parts = ['<?xml version="1.0"?>', '<robot name="freenove_4wd">', '<link name="base_link"/>']
+    if not tilt:
+        parts += ['<link name="base_footprint"/>', _fixed("base_link", "base_footprint", (0, 0, 0)).replace(
+            '<joint name="base_link_joint"', '<joint name="base_joint"')]
+    parts += [_box_link("body", (length, width, BODY_Z[1] - BODY_Z[0]), rgba="0.85 0.3 0.3 1"),
              _fixed("body", "base_link", (0.0, 0.0, (BODY_Z[0] + BODY_Z[1]) / 2))]
     for name, x, y in (("wheel_lf", 1, 1), ("wheel_lr", -1, 1), ("wheel_rf", 1, -1), ("wheel_rr", -1, -1)):
         parts.append(f'<link name="{name}"><visual><origin rpy="{math.pi / 2} 0 0"/><geometry>'

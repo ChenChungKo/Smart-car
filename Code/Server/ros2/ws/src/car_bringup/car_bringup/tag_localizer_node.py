@@ -23,6 +23,11 @@ vio.VioFilter.TAG_SIGMA 0.5); larger while the car turns.
 map -> odom (`publish_tf`, until the Kalman filter of step 2 publishes it): from every pose within `snap_sigma_m`,
 map_T_odom = map_T_base(tag) x inverse(odom_T_base at the picture's time), worked out as soon as odom has reached
 that time (/odom's TF comes 30 times a second, often just after the picture); republished at 20 Hz.
+
+With the Kalman filter (publish_tf false, ekf_params.py): the filter weighs /tag_pose/<camera> and leaves out a pose
+more than `reset_sigma` sigmas from its estimate. When `reset_count` such poses in a row agree with each other (each
+one's map -> odom puts the car within 3 sigmas of the latest), the car is not where the filter thinks (carried by
+hand, or lost): the latest pose goes to /set_pose and the filter starts again from it.
 """
 from __future__ import annotations
 
@@ -37,10 +42,12 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
+from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Image, Imu, JointState
 from tf2_ros import Buffer, TransformBroadcaster, TransformListener
 
 from car_bringup.car_server import CAR_DIR, car_nav
+from car_bringup.ekf_params import REJECT_SIGMA
 from aruco_localizer import ArucoLocalizer      # Code/Server/aruco_localizer.py
 
 
@@ -87,6 +94,8 @@ class TagLocalizer(Node):
         self.settle = float(self.declare_parameter("settle_s", 0.6).value)
         self.max_turn = math.radians(float(self.declare_parameter("max_turn_dps", 30.0).value))
         self.period = 1.0 / float(self.declare_parameter("max_rate_hz", 2.0).value)
+        self.reset_sigma = float(self.declare_parameter("reset_sigma", REJECT_SIGMA).value)
+        self.reset_count = int(self.declare_parameter("reset_count", 3).value)
 
         arena = json.loads((CAR_DIR / "arena_map.json").read_text(encoding="utf-8"))
         self.loc = ArucoLocalizer(arena, car_nav())
@@ -103,6 +112,13 @@ class TagLocalizer(Node):
         self.map_T_odom = None           # 3x3, planar
         self.pending = None              # (picture time, map_T_base 3x3) waiting for odom at that time
         self.count = self.used = 0
+        self.filter_var = (0.0, 0.0, 0.0)  # x, y, yaw variance of the Kalman filter's estimate
+        self.strays: list = []           # (map_T_odom 3x3, sigma m, sigma rad) of poses the filter would not take
+        self.checks: list = []           # tag poses waiting for TF (map and odom) to reach their picture's time
+        self.resets = 0
+        if not self.publish_tf:
+            self.pub_reset = self.create_publisher(PoseWithCovarianceStamped, "set_pose", 1)
+            self.create_subscription(Odometry, "odometry/filtered", self._on_filtered, 5)
         self.create_subscription(JointState, "joint_states", self._on_joints, 10)
         self.create_subscription(Imu, "imu/data", lambda m: setattr(self, "gz", m.angular_velocity.z), 20)
         for role in self.roles:
@@ -110,7 +126,8 @@ class TagLocalizer(Node):
                                      qos_profile_sensor_data)
         self.create_timer(0.05, self._republish)
         self.create_timer(30.0, self._report)
-        self.get_logger().info(f"tags from {', '.join(self.roles)}; map -> odom {'on' if self.publish_tf else 'off'}")
+        self.get_logger().info(f"tags from {', '.join(self.roles)}; map -> odom "
+                               f"{'from the tags' if self.publish_tf else 'by the Kalman filter'}")
 
     def _now(self) -> float:
         return self.get_clock().now().nanoseconds * 1e-9
@@ -172,6 +189,69 @@ class TagLocalizer(Node):
         if self.publish_tf and sxy <= self.snap_sigma:
             self.pending = (t, planar(joint.x, joint.y, joint.yaw))
             self._snap()
+        if not self.publish_tf:
+            self.checks.append((out, t, planar(joint.x, joint.y, joint.yaw), sxy, syaw))
+            self._run_checks()
+
+    def _on_filtered(self, msg: Odometry) -> None:
+        c = msg.pose.covariance
+        self.filter_var = (c[0], c[7], c[35])
+
+    def _planar_at(self, target: str, t: Time) -> np.ndarray | None:
+        try:
+            tr = self.tf_buffer.lookup_transform(target, self.base, t).transform
+        except Exception:  # noqa: BLE001 (tf2 lookup errors)
+            return None
+        return planar(tr.translation.x, tr.translation.y, 2.0 * math.atan2(tr.rotation.z, tr.rotation.w))
+
+    def _run_checks(self) -> None:
+        """Check the waiting tag poses, in order, once TF has both the filter's and odom's pose at their time (the
+        picture is often newer than the latest TF, 30 a second); dropped after 1 s (no filter running yet)."""
+        while self.checks:
+            pose, t, map_T_base, sxy, syaw = self.checks[0]
+            if not (self.tf_buffer.can_transform(self.map_frame, self.base, t)
+                    and self.tf_buffer.can_transform(self.odom_frame, self.base, t)):
+                if (self.get_clock().now() - t).nanoseconds < 1e9:
+                    return
+                self.checks.pop(0)
+                continue
+            self.checks.pop(0)
+            self._check(pose, t, map_T_base, sxy, syaw)
+
+    def _check(self, pose: PoseWithCovarianceStamped, t: Time, map_T_base: np.ndarray, sxy: float, syaw: float) -> None:
+        """Reset the Kalman filter when `reset_count` tag poses in a row agree with each other but not with it."""
+        est = self._planar_at(self.map_frame, t)          # the filter's estimate at the picture's time
+        odom_T_base = self._planar_at(self.odom_frame, t)
+        if est is None or odom_T_base is None:
+            return
+        d = np.linalg.inv(est) @ map_T_base
+        vx, vy, vyaw = self.filter_var
+        m2 = (d[0, 2] ** 2 / (sxy * sxy + vx) + d[1, 2] ** 2 / (sxy * sxy + vy)
+              + math.atan2(d[1, 0], d[0, 0]) ** 2 / (syaw * syaw + vyaw))
+        if m2 <= self.reset_sigma ** 2:
+            self.strays.clear()
+            return
+        self.strays = (self.strays + [(map_T_base @ np.linalg.inv(odom_T_base), sxy, syaw)])[-self.reset_count:]
+        if len(self.strays) < self.reset_count:
+            return
+        for map_T_odom, s1, y1 in self.strays[:-1]:     # each one's map -> odom, carried to the latest picture's time
+            d = np.linalg.inv(map_T_base) @ map_T_odom @ odom_T_base
+            if (math.hypot(d[0, 2], d[1, 2]) > 3.0 * math.hypot(s1, sxy)
+                    or abs(math.atan2(d[1, 0], d[0, 0])) > 3.0 * math.hypot(y1, syaw)):
+                return
+        reset = PoseWithCovarianceStamped()
+        reset.header = pose.header
+        reset.pose.pose = pose.pose.pose
+        cov = list(pose.pose.covariance)
+        cov[14] = cov[21] = cov[28] = 1e-6
+        reset.pose.covariance = cov
+        self.pub_reset.publish(reset)
+        self.resets += 1
+        self.strays.clear()
+        p = pose.pose.pose
+        self.get_logger().warn(f"{self.reset_count} tag poses agree but not with the Kalman filter: reset to "
+                               f"x {p.position.x:.3f} y {p.position.y:.3f} "
+                               f"yaw {math.degrees(2 * math.atan2(p.orientation.z, p.orientation.w)):.1f} deg")
 
     def _snap(self) -> None:
         """map -> odom from the pending tag pose, once odom reaches its time (dropped after 1 s)."""
@@ -191,6 +271,7 @@ class TagLocalizer(Node):
 
     def _republish(self) -> None:
         self._snap()
+        self._run_checks()
         if not self.publish_tf or self.map_T_odom is None:
             return
         m = self.map_T_odom
@@ -203,8 +284,9 @@ class TagLocalizer(Node):
         self.tf_out.sendTransform(tf)
 
     def _report(self) -> None:
-        self.get_logger().info(f"last 30 s: {self.count} pictures looked at, {self.used} with a pose")
-        self.count = self.used = 0
+        resets = f", {self.resets} filter resets" if not self.publish_tf else ""
+        self.get_logger().info(f"last 30 s: {self.count} pictures looked at, {self.used} with a pose{resets}")
+        self.count = self.used = self.resets = 0
 
 
 def main() -> None:

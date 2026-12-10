@@ -40,6 +40,10 @@ Visualization Manager:
       Head Radius: 0.015
       Covariance:
         Value: true
+        Position:
+          Value: true
+        Orientation:
+          Value: false
     - Class: rviz_default_plugins/RobotModel
       Name: Car
       Enabled: true
@@ -120,6 +124,47 @@ Visualization Manager:
         Head Length: 0.02
         Head Radius: 0.01
         Color: 255; 170; 0
+      Covariance:
+        Value: false
+    - Class: rviz_default_plugins/Odometry
+      Name: Kalman filter
+      Enabled: true
+      Topic:
+        Value: /odometry/filtered
+      Keep: 1
+      Position Tolerance: 0.001
+      Angle Tolerance: 0.001
+      Shape:
+        Value: Arrow
+        Shaft Length: 0.08
+        Shaft Radius: 0.004
+        Head Length: 0.02
+        Head Radius: 0.01
+        Color: 0; 200; 255
+      Covariance:
+        Value: true
+        Position:
+          Value: true
+          Color: 0; 200; 255
+          Alpha: 0.3
+          Scale: 2
+        Orientation:
+          Value: false
+    - Class: rviz_default_plugins/Odometry
+      Name: Kalman track
+      Enabled: true
+      Topic:
+        Value: /odometry/filtered
+      Keep: 300
+      Position Tolerance: 0.02
+      Angle Tolerance: 0.1
+      Shape:
+        Value: Arrow
+        Shaft Length: 0.04
+        Shaft Radius: 0.003
+        Head Length: 0.015
+        Head Radius: 0.008
+        Color: 0; 200; 255
       Covariance:
         Value: false
     - Class: rviz_imu_plugin/Imu

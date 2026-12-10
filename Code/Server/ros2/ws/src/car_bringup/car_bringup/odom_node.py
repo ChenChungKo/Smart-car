@@ -55,6 +55,7 @@ class OdomNode(Node):
         self.imu_yaw0 = None
         self.imu_yaw = None
         self.imu_t = None
+        self.imu_gz = 0.0
         self.volts = None
         self.cmd = (0.0, 0.0, 0.0)
         self.last = time.monotonic()
@@ -73,6 +74,7 @@ class OdomNode(Node):
         if self.imu_yaw0 is None:
             self.imu_yaw0 = yaw - self.yaw            # keep the heading odom already has
         self.imu_yaw = yaw
+        self.imu_gz = msg.angular_velocity.z
         self.imu_t = time.monotonic()
 
     def _on_battery(self, msg: BatteryState) -> None:
@@ -114,10 +116,15 @@ class OdomNode(Node):
         sxy = 0.01 + 0.05 * self.dist
         odom.pose.covariance[0] = odom.pose.covariance[7] = sxy * sxy
         odom.pose.covariance[35] = math.radians(3.0 if imu_ok else 10.0) ** 2
-        odom.twist.twist.linear.x, odom.twist.twist.linear.y = vx * k, vy * k
-        odom.twist.twist.angular.z = wz
-        odom.twist.covariance[0] = odom.twist.covariance[7] = 0.0004
-        odom.twist.covariance[35] = 0.01
+        # The velocity as driven above (the start loss taken off; the turn rate from the gyro), for the Kalman filter.
+        # 1 sigma: standing (nothing commanded) 1 mm/s; driving 5 mm/s plus 5 % (the speed model, project notes).
+        odom.twist.twist.linear.x = fwd / dt if dt > 0 else 0.0
+        odom.twist.twist.linear.y = side / dt if dt > 0 else 0.0
+        odom.twist.twist.angular.z = self.imu_gz if imu_ok else wz
+        for i, v in ((0, vx * k), (7, vy * k)):
+            sv = 0.001 if (vx, vy, wz) == (0.0, 0.0, 0.0) else 0.005 + 0.05 * abs(v)
+            odom.twist.covariance[i] = sv * sv
+        odom.twist.covariance[35] = math.radians(0.5 if imu_ok else 10.0) ** 2
         self.pub.publish(odom)
         if self.publish_tf:
             t = TransformStamped()
