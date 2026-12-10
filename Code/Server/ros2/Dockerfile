@@ -34,6 +34,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # OpenCV as on the Pi (4.10), over the apt one; --no-deps keeps the apt numpy that cv_bridge was built with.
 RUN pip3 install --no-cache-dir --break-system-packages --no-deps opencv-python-headless==4.10.0.84
 
+# rqt's TF tree (rqt --standalone rqt_tf_tree), added later: its own layer, so the build keeps the layers above.
+RUN apt-get update && apt-get install -y --no-install-recommends ros-jazzy-rqt-tf-tree \
+    && rm -rf /var/lib/apt/lists/*
+
 # The car's own code (Code/Server) is mounted at /car by run.sh; the nodes import it from there.
 ENV CAR_SERVER_DIR=/car \
     PYTHONDONTWRITEBYTECODE=1 \

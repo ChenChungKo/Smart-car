@@ -32,6 +32,7 @@ setup(
             "teleop_panel = car_bringup.teleop_panel:main",
             "tag_localizer = car_bringup.tag_localizer_node:main",
             "arena_map = car_bringup.arena_map_node:main",
+            "motion_node = car_bringup.motion_node:main",
         ],
     },
 )

@@ -78,6 +78,7 @@ def generate_launch_description() -> LaunchDescription:
         Node(package="car_bringup", executable="gimbal_node", parameters=[{"armed": armed}], output="screen"),
         Node(package="car_bringup", executable="base_node", parameters=[{"armed": armed}], output="screen"),
         Node(package="car_bringup", executable="odom_node", output="screen"),
+        Node(package="car_bringup", executable="motion_node", output="screen"),
         OpaqueFunction(function=_cameras),
         Node(package="car_bringup", executable="arena_map", parameters=[{"map_yaml": LaunchConfiguration("map")}],
              output="screen"),

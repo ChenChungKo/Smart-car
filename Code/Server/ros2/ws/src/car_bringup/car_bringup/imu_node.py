@@ -13,7 +13,8 @@ Tilt (`tilt_tf`, the launch turns it on): TF base_footprint -> base_link turns b
 footprint is the car's place on the floor, base_link the body), so the car, its cameras and the ultrasonic tip in
 rviz2 as the real car does (lifted by hand, on the ramp), and the tag fit uses the cameras as they really point. Level
 is how the car stands at start, measured with the gyro bias (the module is not mounted exactly level, and the cameras
-were calibrated with the car on the floor); a start tilted more than `level_max_deg` is not taken as level (0 then).
+were calibrated with the car on the floor); a start tilted more than `level_max_deg` is not taken as level (0 then). base_link is also lifted by the height
+odom_node works out on a ramp (/odom pose z), so up there the cameras are where they really are.
 
 Topics: /imu/data (sensor_msgs/Imu), /imu/mag (MagneticField), /imu/temperature (Temperature),
         /imu/module_rpy (geometry_msgs/Vector3Stamped, rad: x roll, y pitch, z yaw, the module's own axes).
@@ -28,6 +29,7 @@ from geometry_msgs.msg import TransformStamped, Vector3Stamped
 from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Imu, MagneticField, Temperature
 from tf2_ros import TransformBroadcaster
 
@@ -75,6 +77,9 @@ class ImuNode(Node):
         self.pub_temp = self.create_publisher(Temperature, "imu/temperature", 2)
         self.pub_rpy = self.create_publisher(Vector3Stamped, "imu/module_rpy", 10)
         self.tf = TransformBroadcaster(self) if self.tilt_tf else None
+        self.height = 0.0                             # m above the floor, from /odom (on a ramp)
+        if self.tilt_tf:
+            self.create_subscription(Odometry, "odom", lambda m: setattr(self, "height", m.pose.pose.position.z), 5)
         self.roll = self.pitch = self.yaw = 0.0
         self.last = None
         self.last_t = None
@@ -159,6 +164,7 @@ class ImuNode(Node):
             t = TransformStamped()
             t.header.stamp, t.header.frame_id, t.child_frame_id = stamp, self.footprint, self.base
             q = quaternion(self.roll - self.level[0], self.pitch - self.level[1], 0.0)
+            t.transform.translation.z = float(self.height)
             t.transform.rotation.x, t.transform.rotation.y, t.transform.rotation.z, t.transform.rotation.w = q
             self.tf.sendTransform(t)
 

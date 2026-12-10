@@ -34,3 +34,15 @@ def car_nav() -> dict:
 
 def camera_hardware() -> dict:
     return json.loads((CAR_DIR / "camera_hardware.json").read_text(encoding="utf-8"))
+
+
+def tool(name: str):
+    """A module of Code/Server/tools by its file (that folder is not put on sys.path: its names would shadow others)."""
+    import importlib.util
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, CAR_DIR / "tools" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module

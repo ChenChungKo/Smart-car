@@ -7,8 +7,12 @@ The car has no wheel encoders, so this is dead reckoning, the same as the car's 
     (tools/explore_map.py speed_scale, from /battery).
   - start loss: every start forward or back (from standing, or turning the other way) the first `start_loss_m`
     (1.2 cm, tools/explore_map.py START_LOSS_M) is not driven: the wheels take that long to get going.
-It drifts: drives are off by a few percent; the speed model was fitted at full drive power (~0.2 m/s), so slower
-commands are off by more.
+  - slopes (tools/ramp_track.py, measured on the ramp's 17 deg wedges): going up a slope the car covers UP_SCALE
+    (0.84) of its floor speed, going down DOWN_SCALE (1.19); the way along the slope counts cos(pitch) on the floor and
+    sin(climb) up. The height above the floor goes in /odom's pose z (not in the TF: base_footprint stays on the floor;
+    imu_node lifts base_link by it). It is set back to 0 when the car stands level within 3 cm of the floor.
+It drifts: drives are off by a few percent; the speed model was fitted at full drive power (car_nav.json forward_mps,
+0.16 m/s: a drive at that speed gets the very wheel duties the car's tools use), so slower commands are off by more.
 Something that sees the arena (tags now, the lidar later) has to correct it, through map -> odom.
 """
 from __future__ import annotations
@@ -23,6 +27,10 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from sensor_msgs.msg import BatteryState, Imu
 from tf2_ros import TransformBroadcaster
+
+from car_bringup.car_server import tool
+
+ramp = tool("ramp_track")             # SLOPE_DEG, LEVEL_DEG, UP_SCALE, DOWN_SCALE
 
 # tools/explore_map.py: SPEED_AT_V, SPEED_LIMITS and speed_scale() (kept equal; that tool's imports are too heavy here).
 SPEED_AT_V = (7.4, 1.148, 0.145)      # V, scale there, more per V
@@ -56,6 +64,8 @@ class OdomNode(Node):
         self.imu_yaw = None
         self.imu_t = None
         self.imu_gz = 0.0
+        self.pitch = 0.0                              # rad, REP 103: + = nose down
+        self.z = 0.0                                  # m above the floor (on a ramp)
         self.volts = None
         self.cmd = (0.0, 0.0, 0.0)
         self.last = time.monotonic()
@@ -75,6 +85,8 @@ class OdomNode(Node):
             self.imu_yaw0 = yaw - self.yaw            # keep the heading odom already has
         self.imu_yaw = yaw
         self.imu_gz = msg.angular_velocity.z
+        q = msg.orientation
+        self.pitch = math.asin(max(-1.0, min(1.0, 2.0 * (q.w * q.y - q.z * q.x))))
         self.imu_t = time.monotonic()
 
     def _on_battery(self, msg: BatteryState) -> None:
@@ -100,6 +112,13 @@ class OdomNode(Node):
         take = min(abs(fwd), self.loss_left)
         self.loss_left -= take
         fwd -= math.copysign(take, fwd)
+        climb = -math.degrees(self.pitch) * (1.0 if fwd >= 0 else -1.0)    # > 0: this way goes uphill
+        if imu_ok and abs(climb) > ramp.SLOPE_DEG:
+            fwd *= ramp.UP_SCALE if climb > 0 else ramp.DOWN_SCALE
+        self.z = max(self.z + abs(fwd) * math.sin(math.radians(climb)), 0.0)
+        if abs(math.degrees(self.pitch)) < ramp.LEVEL_DEG and self.z < 0.03:
+            self.z = 0.0
+        fwd *= math.cos(self.pitch)                   # on the floor
         side = vy * k * dt
         c, s = math.cos(self.yaw), math.sin(self.yaw)
         self.x += fwd * c - side * s
@@ -109,16 +128,16 @@ class OdomNode(Node):
         stamp = self.get_clock().now().to_msg()
         odom = Odometry()
         odom.header.stamp, odom.header.frame_id, odom.child_frame_id = stamp, self.odom_frame, self.base_frame
-        odom.pose.pose.position.x, odom.pose.pose.position.y = self.x, self.y
+        odom.pose.pose.position.x, odom.pose.pose.position.y, odom.pose.pose.position.z = self.x, self.y, self.z
         odom.pose.pose.orientation.z, odom.pose.pose.orientation.w = math.sin(self.yaw / 2), math.cos(self.yaw / 2)
         # 1 sigma: 1 cm plus 5 % of the distance driven (timed drives measured 2 cm per ~0.5 m segment,
         # project notes 2026-12-08); heading 3 deg with the IMU, 10 deg without.
         sxy = 0.01 + 0.05 * self.dist
         odom.pose.covariance[0] = odom.pose.covariance[7] = sxy * sxy
         odom.pose.covariance[35] = math.radians(3.0 if imu_ok else 10.0) ** 2
-        # The velocity as driven above (the start loss taken off; the turn rate from the gyro), for the Kalman filter.
+        # The velocity as driven above (the start loss taken off, slopes counted; the turn rate from the gyro).
         # 1 sigma: standing (nothing commanded) 1 mm/s; driving 5 mm/s plus 5 % (the speed model, project notes).
-        odom.twist.twist.linear.x = fwd / dt if dt > 0 else 0.0
+        odom.twist.twist.linear.x = fwd / dt if dt > 0 else 0.0     # on the floor (the filter works in the plane)
         odom.twist.twist.linear.y = side / dt if dt > 0 else 0.0
         odom.twist.twist.angular.z = self.imu_gz if imu_ok else wz
         for i, v in ((0, vx * k), (7, vy * k)):

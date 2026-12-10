@@ -1,0 +1,25 @@
+# Move straight without turning (the gyro holds the heading): way "forward" | "back" | "left" | "right" (sideways, the
+# mecanum wheels). distance_m on the floor (on a slope: its horizontal part), measured by /odom.
+string way
+float64 distance_m
+float64 speed_mps        # 0 = the car's calibrated speed (car_nav.json forward_mps / strafe_mps)
+# The ultrasonic, turned the way the car goes (not for back), stops it when an echo comes nearer to the body than the
+# distance still to go + sonic_gap_m. Negative: not watched.
+float64 sonic_gap_m
+# Slopes. From the floor a drive that tilts onto a slope stops, unless onto_slope. With onto_slope and rise_by_m > 0
+# the nose must rise within rise_by_m or it stops. until_level: stop as soon as the car stands level again (back off a
+# slope), at most distance_m. Any move stops when its roll goes 6 deg from the start's (a wheel over an edge).
+bool onto_slope
+float64 rise_by_m
+bool until_level
+---
+float64 moved_m
+float64 turned_deg       # heading change, the slide after the stop included
+string why               # "" = done; else why it stopped early
+string phase             # floor | up | top | down at the end (tools/ramp_track.py)
+bool went_up
+bool went_down
+---
+float64 moved_m
+float64 pitch_deg        # + = nose up
+string phase

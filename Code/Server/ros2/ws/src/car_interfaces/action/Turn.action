@@ -1,0 +1,8 @@
+# Turn on the spot by angle_deg (+ = left, counter-clockwise), until the gyro heading has it (within about 1 deg).
+float64 angle_deg
+float64 max_dps          # top turn rate; 0 = the node's default
+---
+float64 turned_deg       # what the gyro measured, the slide after the stop included
+string why               # "" = done; else why it stopped early
+---
+float64 turned_deg

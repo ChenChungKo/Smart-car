@@ -53,12 +53,17 @@ cd ~/Freenove_4WD_Smart_Car_Kit_for_Raspberry_Pi/Code/Server/ros2
 | csi_camera_node | 車頭/車尾 CSI 相機 / 主機上的 tools/csi_bridge.py（aruco_localizer.CsiGrabber，1280×960）經 /dev/shm（csi_shm.py） | `/camera/<front|rear>/image_raw`、`/camera/<…>/camera_info`（每秒 5 張） | |
 | tag_localizer | 牆上標籤 / aruco_localizer.py（雲台、車頭、車尾相機；雲台靜止時的畫面；每支每秒最多 2 張） | `/tag_pose`、`/tag_pose/<相機>`（map 座標，附誤差）；濾波器跟丟時 `/set_pose` | `/camera/<gimbal|front|rear>/image_raw`、`/joint_states`、`/imu/data`、`/odometry/filtered`、TF |
 | ekf_filter_node | robot_localization 卡爾曼濾波器（參數在 car_bringup/ekf_params.py） | TF map→odom、`/odometry/filtered` | `/odom` 速度、`/imu/data` 轉速、各相機的 `/tag_pose/<相機>` |
+| motion_node | 原地轉指定角度、直走／平移指定距離（action `/turn`、`/drive`，型別在 car_interfaces）；超音波太近、碰到坡道、側傾、IMU 沒資料就停；轉向學到的滑行時間存在 `ws/state/motion_node.json`，下次開機沿用 | `/cmd_vel`、`/gimbal/pan_deg` | `/imu/data`、`/odom`、`/ultrasonic`、`/joint_states` |
 | arena_map | arena_map.json + 建圖工具存的 map.yaml/map.pgm | `/map`、`/arena_markers`（牆、標籤、起點） | |
 | robot_state_publisher | 車子模型：由 car_nav.json 的安裝位置產生（car_bringup/urdf.py） | `/tf`、`/robot_description` | `/joint_states` |
 
 座標：x 朝前、y 朝左、z 朝上；`base_footprint` 在車子中心正下方的地面。
 `map` = 場地：原點在左下角兩面牆的內側交點（arena_map.json），x 沿下方藍牆、y 沿左邊灰牆。launch 參數 `localize:=false` 關掉標籤定位，`map:=<map.yaml>` 換地圖（預設最新一張建圖，`map:=""` 只畫牆）。
 12/10 實車：車停場地中央，雲台 7 個角度的 `/tag_pose` 和主機原本程式差 0–1.5 cm；角度之間差 6–10 cm（誤差模型 1 sigma 約 5 cm）。
+里程計在坡道上照 tools/ramp_track.py 的模型算（上坡 ×0.84、下坡 ×1.19、水平分量、高度放在 /odom 的 z，imu_node 用它抬高 base_link）。
+
+試動作（要 `armed:=true`）：`ros2 action send_goal /turn car_interfaces/action/Turn "{angle_deg: 90}" --feedback`、`ros2 action send_goal /drive car_interfaces/action/Drive "{way: forward, distance_m: 0.3, sonic_gap_m: 0.04}" --feedback`。
+
 map→odom 由卡爾曼濾波器發布：里程計的速度、陀螺儀轉速、各相機的標籤定位依各自的誤差合併；照片晚到也會插回拍照的時間點。和目前估計差超過 5 個標準差的標籤定位不採用；連續 3 張這樣的定位彼此一致（例如車被手搬走），tag_localizer 會用 `/set_pose` 讓濾波器從那裡重新開始。`ekf:=false` 改回 tag_localizer 直接套用每張誤差 ≤ 6 cm 的定位。rviz 的「Kalman filter」顯示濾波器的軌跡與誤差範圍。
 
 ## 還沒做 / 要注意

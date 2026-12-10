@@ -5,7 +5,7 @@
 # Windows (rviz2, rqt, teleop_panel) appear on the Pi desktop, so they show in VNC; the Pi's Chinese font is lent to them.
 # ros2/ws is the workspace (/ws in the container); Code/Server is /car, so the nodes use the car's own modules.
 # The container gets the hardware (I2C, GPIO, serial, cameras): --privileged with /dev from the Pi.
-# Files it writes in ws/ are given back to pi when the command ends.
+# Files it writes in ws/ (build, install, log, state: what the nodes learned) are given back to pi when the command ends.
 here="$(cd "$(dirname "$0")" && pwd)"
 server="$(dirname "$here")"
 mkdir -p "$here/ws/src"
@@ -21,7 +21,7 @@ args=(--rm --net=host --ipc=host --privileged --ulimit core=0
       -v "$server:/car")
 [ -t 0 ] && args+=(-it)
 
-give_back='chown -R '"$(id -u):$(id -g)"' /ws/build /ws/install /ws/log 2>/dev/null'
+give_back='chown -R '"$(id -u):$(id -g)"' /ws/build /ws/install /ws/log /ws/state 2>/dev/null'
 if [ $# -eq 0 ]; then
     exec docker run "${args[@]}" car_ros:jazzy bash -c "bash; $give_back"
 fi
