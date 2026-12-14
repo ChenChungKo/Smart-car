@@ -31,8 +31,7 @@ from pose_kalman import PoseKalman
 from vision_detector import classic_corridor_score
 
 SERVER = Path(__file__).resolve().parent
-SONIC_PIVOT_M = 0.085  # gimbal pan axis ahead of the car centre (the ultrasonic turns about it)
-SONIC_ARM_M = 0.03     # ultrasonic face ahead of the pan axis
+from sonic_mount import SONIC_ARM_M, SONIC_PIVOT_M  # noqa: E402  (car_nav.json "sonic": pan axis ahead of the centre, face ahead of the axis)
 SONIC_AHEAD_M = SONIC_PIVOT_M + SONIC_ARM_M  # ultrasonic face ahead of the car centre, facing forward
 SONIC_HALF_DEG = 8.0   # assumed half width of the ultrasonic beam; the HC-SR04's is wider
 SCAN_STEP_M = 0.15     # longest lane step between two looks with the ultrasonic only

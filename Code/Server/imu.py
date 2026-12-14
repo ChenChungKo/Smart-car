@@ -63,6 +63,7 @@ class Gy95t:
         self._raw_yaw_deg = 0.0       # integral of the gyro z since start, no bias removed
         self._raw_yaw_t: float | None = None
         self._stop = threading.Event()
+        self._fresh = threading.Event()   # set with every new sample (wait_new)
         self._thread = threading.Thread(target=self._run, daemon=True, name="gy95t")
 
     def start(self) -> "Gy95t":
@@ -76,6 +77,14 @@ class Gy95t:
     def latest(self) -> ImuSample | None:
         with self._lock:
             return self._sample
+
+    def wait_new(self, timeout: float) -> ImuSample | None:
+        """The newest sample once one has come since the last call (None after `timeout` s without): a reader that
+        sleeps until there is something, instead of asking latest() again and again."""
+        if not self._fresh.wait(timeout):
+            return None
+        self._fresh.clear()
+        return self.latest()
 
     def yaw_integral(self) -> tuple[float, float | None]:
         """(deg, time.monotonic() of the last frame in it): the gyro z summed over every frame since start."""
@@ -110,6 +119,7 @@ class Gy95t:
                                     self._raw_yaw_deg += sample.gyro_dps[2] * min(sample.t - self._raw_yaw_t, 0.1)
                                 self._raw_yaw_t = sample.t
                                 self._sample = sample
+                            self._fresh.set()
             except (serial.SerialException, OSError):
                 time.sleep(1.0)                                   # unplugged: try again
 

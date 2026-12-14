@@ -49,6 +49,7 @@ MIN_TAGS = 3             # fewer in the front and rear cameras' view: 3-7 cm and
 ECHO_MAX_M = 0.60        # walls farther than this are not measured by their echo (under 50 cm sd 1 cm, at 1 m 2.4 cm)
 PAN_OVER_DEG = 10.0      # the gimbal reaches 90 deg: a wall this much past it is still met squarely enough
 THERE_M, THERE_DEG = 0.035, 6.0      # at the goal: align takes it from there
+KEEP_M = THERE_M          # a kept way still holds while each slide ends this near its leg's end (else: planned again)
 LONG_CLEAR_M = 0.015     # ... and were the drive to run long, the body still this far from everything
 MAX_LEGS = 25
 MAX_UNSURE = 3           # moves with one axis dead reckoned (short ones, beside a wall) before the gimbal's tags are asked
@@ -409,30 +410,33 @@ class Lap:
         raise Trouble("in front of the ramp: not brought to its foot")
 
     def go_to(self, goal, there_m: float = THERE_M, there_deg: float = THERE_DEG) -> None:
-        """The way from where it is, its first leg driven, where it is now, the way again (body_plan.py)."""
+        """The way from where it is, its first leg driven, where it is now, the way again (body_plan.py). Where the car
+        ended near enough the way (KEEP_M) and nothing stopped it, the rest of that way is kept (BodyPlanner.follow:
+        each leg again from where it really stands, checked on the map) instead of searching anew."""
         looked = False
+        kept = None                                      # (the way's legs as [(kind, pose after it)], planner, stops then)
         for _ in range(MAX_LEGS):
             if math.hypot(goal[0] - self.pose[0], goal[1] - self.pose[1]) <= there_m and abs(math.degrees(wrap(goal[2] - self.pose[2]))) <= there_deg:
                 return
             t0 = time.monotonic()
-            self.doing("計算路線")
-            self.show(goal=list(goal), path=[])
-            p = self.body.plan(self.pose, goal)
-            if p is None and self.back_out():
-                continue
-            if p is None and not looked and not self.looked_here():
-                self.say(f"  no way on the map yet [{time.monotonic() - t0:.1f} s]: looks round from here")
-                looked = True
-                self.sweep("looked round")
-                continue
-            if p is None and self.body.at(*self.pose) < MIN_CLEAR_M:
-                raise Trouble(f"stuck: {self.body.at(*self.pose) * 100:.1f} cm of room where it stands, and no way back out")
+            p = None
+            if kept is not None and kept[1] is self.body and kept[2] == self.stops:
+                p = self.body.follow(self.pose, kept[0], KEEP_M, NEAR_M, math.radians(HEADING_OK_DEG))
+                if p is not None and not p["legs"]:
+                    p = None                             # its way done, yet not there: find it again
+                if p is not None:
+                    self.say(f"  the rest of the plan: {legs_text(p)} [{time.monotonic() - t0:.1f} s]")
+                else:
+                    self.say("  off the plan here: planned again")
+            kept = None
             if p is None:
-                raise NoWay(f"no way from ({self.pose[0] * 100:.1f},{self.pose[1] * 100:.1f}) {math.degrees(self.pose[2]):+.0f} deg on the map "
-                              f"(room where it stands {self.body.at(*self.pose) * 100:.1f} cm)")
-            if not p["legs"]:
-                return
-            self.say(f"  plan: {legs_text(p)} [{time.monotonic() - t0:.1f} s, {p['nodes']} nodes]")
+                p, swept = self.find_way(goal, t0, looked)
+                looked = looked or swept
+                if p is None:                             # it looked round or backed out: the way again from there
+                    continue
+                if not p["legs"]:
+                    return
+            kept = (p.get("kept") or [(k, q) for (k, _a), q in zip(p["legs"], p["poses"])], self.body, self.stops)
             self.show(path=[list(q) for q in p["poses"]])
             kind, amount = p["legs"][0]
             if kind.startswith("turn"):
@@ -462,6 +466,27 @@ class Lap:
                 if text:
                     self.say("  " + text)
         raise Trouble(f"not there after {MAX_LEGS} legs")
+
+    def find_way(self, goal, t0: float, looked: bool) -> tuple[dict | None, bool]:
+        """(the way searched from where it stands (body_plan.py), did it look round). No way where it first backed out or
+        looked round (then the caller asks again); Trouble / NoWay where there is none."""
+        self.doing("計算路線")
+        self.show(goal=list(goal), path=[])
+        p = self.body.plan(self.pose, goal)
+        if p is None and self.back_out():
+            return None, False
+        if p is None and not looked and not self.looked_here():
+            self.say(f"  no way on the map yet [{time.monotonic() - t0:.1f} s]: looks round from here")
+            self.sweep("looked round")
+            return None, True
+        if p is None and self.body.at(*self.pose) < MIN_CLEAR_M:
+            raise Trouble(f"stuck: {self.body.at(*self.pose) * 100:.1f} cm of room where it stands, and no way back out")
+        if p is None:
+            raise NoWay(f"no way from ({self.pose[0] * 100:.1f},{self.pose[1] * 100:.1f}) {math.degrees(self.pose[2]):+.0f} deg on the map "
+                        f"(room where it stands {self.body.at(*self.pose) * 100:.1f} cm)")
+        if p["legs"]:
+            self.say(f"  plan: {legs_text(p)} [{time.monotonic() - t0:.1f} s, {p['nodes']} nodes]")
+        return p, False
 
     def looked_here(self) -> bool:
         return self.swept is not None and math.hypot(self.pose[0] - self.swept[0], self.pose[1] - self.swept[1]) <= LOOKED_M \

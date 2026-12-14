@@ -10,6 +10,7 @@ While it runs, the car's own tools cannot open these cameras (a camera has one o
 
     python3 tools/csi_bridge.py                       # front and rear, 1280 x 960
     python3 tools/csi_bridge.py --cameras front --max-fps 10
+    python3 tools/csi_bridge.py --pace-fps 4          # what ros2/run.sh starts: 4 pictures a second, the camera's exposure
 """
 from __future__ import annotations
 
@@ -33,6 +34,9 @@ def main() -> None:
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--height", type=int, default=960)
     ap.add_argument("--max-fps", type=float, default=None, help="cap the cameras' rate (default: their own)")
+    ap.add_argument("--pace-fps", type=float, default=None,
+                    help="take only this many pictures a second off each camera, which keeps its own rate and exposure "
+                         "(default: every one)")
     args = ap.parse_args()
 
     mounts = json.loads((SERVER / "car_nav.json").read_text(encoding="utf-8"))["camera_mounts"]
@@ -40,7 +44,8 @@ def main() -> None:
     for n in names:
         if n not in ("front", "rear"):
             sys.exit(f"--cameras: front and/or rear, not {n!r}")
-    grabbers = {n: CsiGrabber(n, int(mounts[n]["camera_num"]), args.width, args.height, args.max_fps).start()
+    grabbers = {n: CsiGrabber(n, int(mounts[n]["camera_num"]), args.width, args.height, args.max_fps,
+                             args.pace_fps).start()
                 for n in names}
     writers = {n: ShmFrameWriter(n, args.height, args.width) for n in names}
     stop = []

@@ -21,7 +21,7 @@ cd ~/Freenove_4WD_Smart_Car_Kit_for_Raspberry_Pi/Code/Server/ros2
 - `cameras`：`none`、`gimbal`、`left`、`right`，用逗號分隔，預設 `gimbal`；**最多兩支，不要三支 USB 全開**
 - `csi`：`none`、`front`、`rear`，預設 `front,rear`。容器打不開 CSI 相機（要 Pi 的 libcamera），`run.sh` 會在主機上自動啟動
   `tools/csi_bridge.py`，launch 結束時一起關掉（記錄在 /tmp/car_csi_bridge.log）。原本工具的組合是「雲台 + 兩支 CSI」，側邊 USB 不開。
-- `rviz`：`true`（預設）或 `false`
+- `rviz`：`true`（預設）、`false` 或 `drive`（每秒畫 10 次，車子在開的時候用，比較省 CPU）。雲台相機畫面和 IMU 方塊預設不顯示，需要時在 Displays 勾選。rviz 也可以在車子跑的時候自己開關：`./run.sh rviz2 -d /ws/install/car_bringup/share/car_bringup/rviz/car.rviz`。12/11 量測（車子停著）：舊設定 rviz 吃一個核心的 37%、新設定 33%、drive 19%。
 
 ### 鍵盤遙控（另開一個終端機，整台車要用 `armed:=true` 啟動）
 ```bash
@@ -51,9 +51,10 @@ cd ~/Freenove_4WD_Smart_Car_Kit_for_Raspberry_Pi/Code/Server/ros2
 | battery_node | 電池電壓 / adc.py | `/battery` | |
 | usb_camera_node | USB 相機 / foot_cam.py（錯位畫格用 camera_panel.is_torn 濾掉） | `/camera/<gimbal|left|right>/image_raw`、`/camera/<…>/camera_info`（魚眼 equidistant，calibration_patterns 的 K、D） | |
 | csi_camera_node | 車頭/車尾 CSI 相機 / 主機上的 tools/csi_bridge.py（aruco_localizer.CsiGrabber，1280×960）經 /dev/shm（csi_shm.py） | `/camera/<front|rear>/image_raw`、`/camera/<…>/camera_info`（每秒 5 張） | |
-| tag_localizer | 牆上標籤 / aruco_localizer.py（雲台、車頭、車尾相機；雲台靜止時的畫面；每支每秒最多 2 張） | `/tag_pose`、`/tag_pose/<相機>`（map 座標，附誤差）；濾波器跟丟時 `/set_pose` | `/camera/<gimbal|front|rear>/image_raw`、`/joint_states`、`/imu/data`、`/odometry/filtered`、TF |
+| tag_localizer | 牆上標籤 / aruco_localizer.py（雲台、車頭、車尾相機；雲台靜止時的畫面；每支每秒最多 2 張；影像用 reliable 接收，只留最新一張——12/11 桌上 30 秒：best effort 車頭 57–77 張、車尾 9–26 張，reliable 123–150 張，CPU 52% → 85% 一核） | `/tag_pose`、`/tag_pose/<相機>`（map 座標，附誤差）；濾波器跟丟時 `/set_pose` | `/camera/<gimbal|front|rear>/image_raw`、`/joint_states`、`/imu/data`、`/odometry/filtered`、TF |
 | ekf_filter_node | robot_localization 卡爾曼濾波器（參數在 car_bringup/ekf_params.py） | TF map→odom、`/odometry/filtered` | `/odom` 速度、`/imu/data` 轉速、各相機的 `/tag_pose/<相機>` |
 | motion_node | 原地轉指定角度、直走／平移指定距離（action `/turn`、`/drive`，型別在 car_interfaces）；超音波太近、碰到坡道、側傾、IMU 沒資料就停；轉向學到的滑行時間存在 `ws/state/motion_node.json`，下次開機沿用 | `/cmd_vel`、`/gimbal/pan_deg` | `/imu/data`、`/odom`、`/ultrasonic`、`/joint_states` |
+| lap_node | 繞坡道（action `/lap`）：tools/ramp_lap.py 的流程和路線規劃原封不動（存好的地圖 route_follow_debug/lap_map、body_plan 依車身外形找路、一段一段開、每段停下重新定位），開車用 `/turn`、`/drive`，位置用卡爾曼濾波器（不夠確定時照原本用牆的回音，再不行就雲台轉一圈找標籤），坡道腳用車頭相機；地圖這階段不更新 | `/turn`、`/drive`（action client）、`/gimbal/pan_deg`、`/lap/plan`、`/lap/trail`、`/lap/goal`、`/lap/ramp`（手動給定的坡道：黃色虛線框；dry run 時加上越過坡道的黃線；不是感知到的） | `/odometry/filtered`、`/ultrasonic`、`/camera/front/image_raw`（只在找坡道腳時）、`/battery` |
 | arena_map | arena_map.json + 建圖工具存的 map.yaml/map.pgm | `/map`、`/arena_markers`（牆、標籤、起點） | |
 | robot_state_publisher | 車子模型：由 car_nav.json 的安裝位置產生（car_bringup/urdf.py） | `/tf`、`/robot_description` | `/joint_states` |
 
@@ -63,8 +64,25 @@ cd ~/Freenove_4WD_Smart_Car_Kit_for_Raspberry_Pi/Code/Server/ros2
 里程計在坡道上照 tools/ramp_track.py 的模型算（上坡 ×0.84、下坡 ×1.19、水平分量、高度放在 /odom 的 z，imu_node 用它抬高 base_link）。
 
 試動作（要 `armed:=true`）：`ros2 action send_goal /turn car_interfaces/action/Turn "{angle_deg: 90}" --feedback`、`ros2 action send_goal /drive car_interfaces/action/Drive "{way: forward, distance_m: 0.3, sonic_gap_m: 0.04}" --feedback`。
+`/drive` 的 `aim_deg`：行進時對準「起點航向 + aim_deg」；`until_level`：從平地出發要先上坡再下坡、回到平地才停（開過坡道），從坡上出發則一平就停，此時 `distance_m` 只是上限，超音波在 `sonic_gap_m` 就停。
 
-map→odom 由卡爾曼濾波器發布：里程計的速度、陀螺儀轉速、各相機的標籤定位依各自的誤差合併；照片晚到也會插回拍照的時間點。和目前估計差超過 5 個標準差的標籤定位不採用；連續 3 張這樣的定位彼此一致（例如車被手搬走），tag_localizer 會用 `/set_pose` 讓濾波器從那裡重新開始。`ekf:=false` 改回 tag_localizer 直接套用每張誤差 ≤ 6 cm 的定位。rviz 的「Kalman filter」顯示濾波器的軌跡與誤差範圍。
+繞坡道（車先放在坡道前面，要 `armed:=true`）：
+```bash
+./run.sh ros2 launch car_bringup car.launch.py armed:=true map:=/car/route_follow_debug/lap_map/map.yaml
+./run.sh 'ros2 action send_goal /lap car_interfaces/action/Lap "{laps: 1, dry_run: true}"'   # 只規劃，不會動：rviz 畫出繞回坡道前的路線
+./run.sh 'ros2 action send_goal /lap car_interfaces/action/Lap "{laps: 1}" --feedback'      # 真的開；Ctrl+C 會取消並停車
+```
+實測轉向和直行準不準（`armed:=true`、車子看得到標籤；一次一個動作）：
+```bash
+./run.sh ros2 run car_bringup motion_check turn 90         # 度，+ = 左轉
+./run.sh ros2 run car_bringup motion_check forward 0.3     # 公尺；back、left、right 也可以
+./run.sh ros2 run car_bringup motion_check summary         # 列出測過的全部和平均誤差
+```
+動作前後各停 2.5 秒，把三支相機的標籤定位合併（和里程計、陀螺儀無關），算出實際轉了幾度、走了幾公分；結果累積在 `ws/log/motion_check.csv`。
+
+每次的紀錄在 `ws/log/lap/<時間>/`（console.log、trail.json）；真的開車的那幾次還有 `bag/`：里程計、濾波器、IMU、各相機的標籤定位、輪子指令、雲台、超音波、電池、TF、規劃路線和 /turn /drive 的回報（不錄影像，一圈約 10 MB；lap_node 參數 `record_bag:=false` 可關掉）。事後看：`./run.sh ros2 bag info /ws/log/lap/<時間>/bag`。rviz：黃色虛線框是坡道（lap_node 一啟動就畫）、黃線是 dry run 時越過坡道那段（真的繞圈時改由紫色路線顯示）、紫色是接下來要開的路線、橘色是走過的位置；車上只畫青色的濾波器位置（標籤定位「Tag pose」預設不顯示，要看時在 Displays 勾選）。坡道位置是**手動給定**的 lap_node 參數 `ramp_line_m`（1.27）、`ramp_feet_m`（[0.365, 1.11]），車子沒有自己找坡道（tools/ramp_find.py 還沒成功）。
+
+map→odom 由卡爾曼濾波器發布：里程計的速度、陀螺儀轉速、各相機的標籤定位依各自的誤差合併；照片晚到也會插回拍照的時間點。和目前估計差超過 5 個標準差的標籤定位不採用；連續 3 張這樣的定位彼此一致（例如車被手搬走），tag_localizer 會用 `/set_pose` 讓濾波器從那裡重新開始。`ekf:=false` 改回 tag_localizer 直接套用每張誤差 ≤ 6 cm 的定位。rviz 的「Kalman filter」顯示濾波器目前的位置與誤差範圍，「Kalman track」是走過的軌跡（arena_map 發布的 `/track`，一條線）。
 
 ## 還沒做 / 要注意
 - 光達：到貨後加 sllidar_ros2（`ws/src/sllidar_ros2` 已編譯好，C1 用 `serial_port:=/dev/ttyAMA0`）。

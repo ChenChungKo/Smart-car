@@ -171,6 +171,67 @@ class BodyPlanner:
                         heapq.heappush(heap, (cc + greed * S_PER_M["forward"] * left, len(nodes) - 1))
         return None, len(nodes) >= MAX_NODES
 
+    def follow(self, start, kept, off_m: float, done_m: float, done_rad: float) -> dict | None:
+        """The rest of a way found earlier, from where the car really stands: as plan() gives it (and "kept": the earlier
+        way's legs still to go, as given, so the next call measures against the same ends), or None if that way no
+        longer holds (then plan again). kept: [(kind, pose after that leg)] of the earlier way. Each turn goes to its
+        leg's heading, each slide as far as its leg's end along where the car now heads; legs already done are dropped
+        (less than done_m / done_rad left; a slide also where the car stands within off_m of its end and has begun the
+        turn after it). It does not hold where a slide would end more than off_m beside its leg's end, the heading is
+        more than 2 x done_rad off a slide's, a slide ran more than off_m past its end, or the body would come nearer
+        anything than the search allows (checked every STEP_M and TURN_DEG of the way)."""
+        self.allow_here(start)
+        here = self.at(*start)
+        if here < MIN_CLEAR_M:
+            return None
+
+        def need(x: float, y: float) -> float:
+            return min(CLEAR_M, here) if math.hypot(x - start[0], y - start[1]) <= NEAR_START_M else CLEAR_M
+
+        x, y, yaw = start[0], start[1], wrap(start[2])
+        legs, poses, rooms, seconds, rest = [], [], [], 0.0, []
+        for kind, (bx, by, byaw) in kept:
+            if kind.startswith("turn"):
+                t = wrap(byaw - yaw)
+                if abs(t) < done_rad:
+                    continue
+                n = max(int(math.ceil(abs(math.degrees(t)) / TURN_DEG)), 1)
+                least = min(self.at(x, y, yaw + t * k / n) for k in range(1, n + 1))
+                if least < need(x, y) - 1e-6 or least <= 0.0:
+                    return None
+                yaw = wrap(yaw + t)
+                legs.append(("turn left" if t > 0 else "turn right", t))
+                seconds += abs(math.degrees(t)) * TURN_S_PER_DEG + TURN_LEG_S
+            else:
+                if abs(wrap(byaw - yaw)) > 2.0 * done_rad:
+                    if not legs and math.hypot(bx - x, by - y) <= off_m:
+                        continue                                     # done; the turn after it begun
+                    return None
+                a = yaw + math.radians(WAY[kind])
+                dx, dy = bx - x, by - y
+                d = dx * math.cos(a) + dy * math.sin(a)              # along the slide
+                if abs(-dx * math.sin(a) + dy * math.cos(a)) > off_m:   # beside its end
+                    return None
+                if d < done_m:
+                    if d < -off_m:                                    # ran this far past its end: not this way
+                        return None
+                    continue
+                n = max(int(math.ceil(d / STEP_M)), 1)
+                least = math.inf
+                for k in range(1, n + 1):
+                    px, py = x + d * k / n * math.cos(a), y + d * k / n * math.sin(a)
+                    r = self.at(px, py, yaw)
+                    if r < need(px, py) - 1e-6 or r <= 0.0:
+                        return None
+                    least = min(least, r)
+                x, y = x + d * math.cos(a), y + d * math.sin(a)
+                legs.append((kind, d))
+                seconds += d * S_PER_M[kind] + LEG_S
+            poses.append((x, y, yaw))
+            rooms.append(least)
+            rest.append((kind, (bx, by, byaw)))
+        return dict(legs=legs, poses=poses, rooms=rooms, seconds=seconds, nodes=0, kept=rest)
+
     def _legs(self, nodes, n: int) -> dict:
         chain = []
         while n >= 0:

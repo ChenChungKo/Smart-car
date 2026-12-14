@@ -38,6 +38,10 @@ RUN pip3 install --no-cache-dir --break-system-packages --no-deps opencv-python-
 RUN apt-get update && apt-get install -y --no-install-recommends ros-jazzy-rqt-tf-tree \
     && rm -rf /var/lib/apt/lists/*
 
+# Nav2 (planner, controller with MPPI, costmaps, behaviour tree navigator), added later: its own layer.
+RUN apt-get update && apt-get install -y --no-install-recommends ros-jazzy-navigation2 ros-jazzy-nav2-bringup \
+    && rm -rf /var/lib/apt/lists/*
+
 # The car's own code (Code/Server) is mounted at /car by run.sh; the nodes import it from there.
 ENV CAR_SERVER_DIR=/car \
     PYTHONDONTWRITEBYTECODE=1 \

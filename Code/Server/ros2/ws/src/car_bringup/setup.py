@@ -13,6 +13,7 @@ setup(
         ("share/" + package_name, ["package.xml"]),
         ("share/" + package_name + "/launch", glob("launch/*.py")),
         ("share/" + package_name + "/rviz", glob("rviz/*.rviz")),
+        ("share/" + package_name + "/config", glob("config/*")),
     ],
     install_requires=["setuptools"],
     zip_safe=True,
@@ -33,6 +34,8 @@ setup(
             "tag_localizer = car_bringup.tag_localizer_node:main",
             "arena_map = car_bringup.arena_map_node:main",
             "motion_node = car_bringup.motion_node:main",
+            "lap_node = car_bringup.lap_node:main",
+            "motion_check = car_bringup.motion_check:main",
         ],
     },
 )

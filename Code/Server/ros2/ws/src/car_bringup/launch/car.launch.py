@@ -10,7 +10,11 @@ Arguments:
   csi      none | front | rear, comma separated (default front,rear): the CSI cameras, through tools/csi_bridge.py on
            the Pi (ros2/run.sh starts it). The car's tools use the gimbal camera with both CSI cameras, never the side
            USB cameras with them.
-  rviz     true | false   open rviz2 on the desktop (fixed frame map: the arena)
+  rviz     true | false | drive   open rviz2 on the desktop (fixed frame map: the arena). drive: rviz/car_drive.rviz,
+           10 frames a second instead of 15, for while the car drives (rviz2 takes CPU the moves need). The gimbal
+           camera's picture and the IMU box are off in both (tick them under Displays when wanted). rviz2 can also be
+           opened and closed on its own while the car runs:
+             ./run.sh rviz2 -d /ws/install/car_bringup/share/car_bringup/rviz/car.rviz
   localize true | false   tag_localizer: the car's place in the arena from the tags the gimbal and CSI cameras see
   ekf      true | false   the Kalman filter (robot_localization, car_bringup/ekf_params.py) weighs odometry, the gyro
            and the tag poses into map -> odom; false: tag_localizer moves map -> odom to each good tag pose itself
@@ -22,7 +26,6 @@ hardware.
 """
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
-from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
@@ -30,6 +33,15 @@ from launch.substitutions import PathJoinSubstitution
 
 from car_bringup.ekf_params import ekf_parameters
 from car_bringup.urdf import build
+
+
+def _rviz(context):
+    choice = LaunchConfiguration("rviz").perform(context)
+    if choice in ("false", "none", ""):
+        return []
+    name = "car_drive.rviz" if choice == "drive" else "car.rviz"
+    return [Node(package="rviz2", executable="rviz2", output="log",
+                 arguments=["-d", PathJoinSubstitution([FindPackageShare("car_bringup"), "rviz", name])])]
 
 
 def _model(context):
@@ -79,10 +91,9 @@ def generate_launch_description() -> LaunchDescription:
         Node(package="car_bringup", executable="base_node", parameters=[{"armed": armed}], output="screen"),
         Node(package="car_bringup", executable="odom_node", output="screen"),
         Node(package="car_bringup", executable="motion_node", output="screen"),
+        Node(package="car_bringup", executable="lap_node", output="screen"),
         OpaqueFunction(function=_cameras),
         Node(package="car_bringup", executable="arena_map", parameters=[{"map_yaml": LaunchConfiguration("map")}],
              output="screen"),
-        Node(package="rviz2", executable="rviz2", output="log",
-             arguments=["-d", PathJoinSubstitution([FindPackageShare("car_bringup"), "rviz", "car.rviz"])],
-             condition=IfCondition(LaunchConfiguration("rviz"))),
+        OpaqueFunction(function=_rviz),
     ])

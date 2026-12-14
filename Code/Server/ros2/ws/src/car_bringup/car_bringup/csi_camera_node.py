@@ -3,7 +3,7 @@
 
 The container cannot open the CSI cameras (they need Raspberry Pi's libcamera): tools/csi_bridge.py on the Pi grabs
 them as the car's tools do and leaves the latest frame in /dev/shm (csi_shm.py); this node reads it. ros2/run.sh starts
-the bridge with the car's launch. Published 5 times a second (`fps`); the bridge has ~17. The stamp is the capture time (time.monotonic() on the Pi, the same clock here).
+the bridge with the car's launch. Published 4 times a second (`fps`), as ros2/run.sh's bridge takes them (--pace-fps 4; the camera itself runs ~17). The stamp is the capture time (time.monotonic() on the Pi, the same clock here).
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ class CsiCameraNode(Node):
         self.role = self.declare_parameter("role", "front").value
         if self.role not in ("front", "rear"):
             raise ValueError(f"role must be front or rear, not {self.role!r}")
-        fps = float(self.declare_parameter("fps", 5.0).value)    # 3.7 MB a picture: 5 a second keeps the Pi's CPU for the rest
+        fps = float(self.declare_parameter("fps", 4.0).value)    # 3.7 MB a picture: the bridge takes 4 a second (12/14: the CPU was full)
         self.reader = ShmFrameReader(self.role)
         self.bridge = CvBridge()
         self.frame_id = f"{self.role}_camera_optical"

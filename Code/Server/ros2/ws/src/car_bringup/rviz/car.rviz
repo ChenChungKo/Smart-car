@@ -29,7 +29,7 @@ Visualization Manager:
         Durability Policy: Transient Local
     - Class: rviz_default_plugins/PoseWithCovariance
       Name: Tag pose
-      Enabled: true
+      Enabled: false
       Topic:
         Value: /tag_pose
       Shape: Arrow
@@ -150,26 +150,46 @@ Visualization Manager:
           Scale: 2
         Orientation:
           Value: false
-    - Class: rviz_default_plugins/Odometry
+    - Class: rviz_default_plugins/Path
       Name: Kalman track
       Enabled: true
       Topic:
-        Value: /odometry/filtered
-      Keep: 300
-      Position Tolerance: 0.02
-      Angle Tolerance: 0.1
-      Shape:
-        Value: Arrow
-        Shaft Length: 0.04
-        Shaft Radius: 0.003
-        Head Length: 0.015
-        Head Radius: 0.008
-        Color: 0; 200; 255
-      Covariance:
-        Value: false
+        Value: /track
+        Durability Policy: Transient Local
+      Line Style: Lines
+      Line Width: 0.01
+      Color: 0; 200; 255
+      Alpha: 1
+      Pose Style: None
+    - Class: rviz_default_plugins/Path
+      Name: Lap plan
+      Enabled: true
+      Topic:
+        Value: /lap/plan
+      Line Style: Lines
+      Line Width: 0.01
+      Color: 255; 0; 255
+      Alpha: 1
+      Pose Style: None
+    - Class: rviz_default_plugins/Path
+      Name: Lap trail
+      Enabled: true
+      Topic:
+        Value: /lap/trail
+      Line Style: Lines
+      Line Width: 0.01
+      Color: 255; 140; 0
+      Alpha: 1
+      Pose Style: None
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Lap ramp (given by hand)
+      Enabled: true
+      Topic:
+        Value: /lap/ramp
+        Durability Policy: Transient Local
     - Class: rviz_imu_plugin/Imu
       Name: IMU
-      Enabled: true
+      Enabled: false
       Topic:
         Value: /imu/data
       Box properties:
@@ -193,7 +213,7 @@ Visualization Manager:
       Alpha: 0.4
     - Class: rviz_default_plugins/Image
       Name: Gimbal camera
-      Enabled: true
+      Enabled: false
       Topic:
         Value: /camera/gimbal/image_raw
   Global Options:

@@ -26,6 +26,10 @@ if [ $# -eq 0 ]; then
     exec docker run "${args[@]}" car_ros:jazzy bash -c "bash; $give_back"
 fi
 
+# One argument is a shell line (./run.sh 'ros2 ... "{a: 1}"; ...'); several are one command, each argument kept whole
+# (./run.sh ros2 action send_goal /turn car_interfaces/action/Turn "{angle_deg: 90}").
+if [ $# -eq 1 ]; then cmd="$1"; else cmd="$(printf '%q ' "$@")"; fi
+
 # The car's launch: the container cannot open the CSI cameras (they need the Pi's libcamera), so tools/csi_bridge.py
 # grabs them here on the Pi into /dev/shm for the launch's csi_camera_node, and stops with it. csi:=none: not started.
 if [[ "$*" == *car.launch.py* ]]; then
@@ -35,13 +39,13 @@ if [[ "$*" == *car.launch.py* ]]; then
         if pgrep -f "tools/csi_bridge.py" > /dev/null; then
             echo "csi_bridge.py is already running: using it"
         else
-            PYTHONDONTWRITEBYTECODE=1 python3 "$server/tools/csi_bridge.py" --cameras "$csi" > /tmp/car_csi_bridge.log 2>&1 &
+            PYTHONDONTWRITEBYTECODE=1 python3 "$server/tools/csi_bridge.py" --cameras "$csi" --pace-fps 4 > /tmp/car_csi_bridge.log 2>&1 &
             bridge=$!
             trap 'kill $bridge 2>/dev/null; wait $bridge 2>/dev/null' EXIT
             echo "csi_bridge.py ($csi) started, log /tmp/car_csi_bridge.log"
         fi
     fi
-    docker run "${args[@]}" car_ros:jazzy bash -ic "$*; rc=\$?; $give_back; exit \$rc"
+    docker run "${args[@]}" car_ros:jazzy bash -ic "$cmd; rc=\$?; $give_back; exit \$rc"
     exit $?
 fi
-exec docker run "${args[@]}" car_ros:jazzy bash -ic "$*; rc=\$?; $give_back; exit \$rc"
+exec docker run "${args[@]}" car_ros:jazzy bash -ic "$cmd; rc=\$?; $give_back; exit \$rc"

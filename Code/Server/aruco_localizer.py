@@ -471,9 +471,13 @@ class ArucoLocalizer:
 class CsiGrabber:
     """Keep the latest frame from one Picamera2 CSI camera on a worker thread."""
 
-    def __init__(self, name: str, camera_num: int, width: int, height: int, max_fps: float | None = None):
+    def __init__(self, name: str, camera_num: int, width: int, height: int, max_fps: float | None = None,
+                 pace_fps: float | None = None):
         self.name = name
         self.max_fps = max_fps          # None: the camera's own rate (a viewer needs fewer pictures and the CPU less work)
+        # Fewer pictures taken off the camera (each conversion costs CPU) while it keeps its own rate, so the
+        # exposure stays what auto exposure picks at that rate (max_fps lengthens the frame and lets it expose longer).
+        self.pace_fps = pace_fps
         self.camera_num = camera_num
         self.width = width
         self.height = height
@@ -504,7 +508,11 @@ class CsiGrabber:
                     camera.set_controls({"FrameDurationLimits": (int(1e6 / self.max_fps),) * 2})
                 time.sleep(0.8)
                 print(f"{self.name}: CSI camera_num={self.camera_num} {self.width}x{self.height}", flush=True)
+                next_t = 0.0
                 while not self._stop.is_set():
+                    if self.pace_fps:
+                        self._stop.wait(max(next_t - time.monotonic(), 0.0))
+                        next_t = time.monotonic() + 1.0 / self.pace_fps
                     frame = csi_array_to_bgr(camera.capture_array())
                     with self._lock:
                         self._frame = frame

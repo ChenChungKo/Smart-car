@@ -14,7 +14,9 @@ Frames (REP 103/105: x forward, y left, z up; base_footprint on the floor under 
   sonic_pan_link      the ultrasonic's own pan axis (sonic.pivot_x_m); sonic_pan_joint is the commanded pan, as the
   sonic_link          car's tools place the sensor (tools/sense_snapshot.py): arm_m ahead of that axis
   <name>_camera_optical   for images (z forward, x right, y down)
-The body, the wheels and the ultrasonic's height (SONIC_Z, not measured) are drawings; the rest is measured.
+car_nav.json body_m is the car's outline over the wheels (the planners keep it off things; the ramp, 25 cm wide, leaves
+4 cm each side of the 17 cm): the wheels are drawn inside it, the body between them. The body's height, the wheels'
+size and place along the car and the ultrasonic's height (SONIC_Z) are drawings; the rest is measured.
 """
 from __future__ import annotations
 
@@ -23,7 +25,8 @@ import math
 from car_bringup.car_server import car_nav
 
 IMU_XYZ = (0.026, 0.0, 0.115)
-WHEEL_R, WHEEL_W = 0.03, 0.025
+WHEEL_R, WHEEL_W = 0.03, 0.025         # not measured yet
+WHEEL_GAP = 0.005                     # between a wheel and the body
 BODY_Z = (0.03, 0.08)                 # bottom and top of the drawn body, m
 SONIC_Z = 0.09                        # m above the floor: not measured
 
@@ -58,13 +61,13 @@ def build(tilt: bool = False) -> str:
     if not tilt:
         parts += ['<link name="base_footprint"/>', _fixed("base_link", "base_footprint", (0, 0, 0)).replace(
             '<joint name="base_link_joint"', '<joint name="base_joint"')]
-    parts += [_box_link("body", (length, width, BODY_Z[1] - BODY_Z[0]), rgba="0.85 0.3 0.3 1"),
+    parts += [_box_link("body", (length, width - 2 * (WHEEL_W + WHEEL_GAP), BODY_Z[1] - BODY_Z[0]), rgba="0.85 0.3 0.3 1"),
              _fixed("body", "base_link", (0.0, 0.0, (BODY_Z[0] + BODY_Z[1]) / 2))]
     for name, x, y in (("wheel_lf", 1, 1), ("wheel_lr", -1, 1), ("wheel_rf", 1, -1), ("wheel_rr", -1, -1)):
         parts.append(f'<link name="{name}"><visual><origin rpy="{math.pi / 2} 0 0"/><geometry>'
                      f'<cylinder radius="{WHEEL_R}" length="{WHEEL_W}"/></geometry>'
                      f'<material name="{name}_m"><color rgba="0.1 0.1 0.1 1"/></material></visual></link>')
-        parts.append(_fixed(name, "base_link", (x * (length / 2 - 0.05), y * (width / 2 + WHEEL_W / 2), WHEEL_R)))
+        parts.append(_fixed(name, "base_link", (x * (length / 2 - 0.05), y * (width / 2 - WHEEL_W / 2), WHEEL_R)))
 
     parts += [_box_link("imu_link", (0.02, 0.015, 0.005), rgba="0.1 0.7 0.2 1"), _fixed("imu_link", "base_link", IMU_XYZ)]
 

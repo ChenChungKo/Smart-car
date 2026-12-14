@@ -22,6 +22,7 @@ Topics: /imu/data (sensor_msgs/Imu), /imu/mag (MagneticField), /imu/temperature 
 from __future__ import annotations
 
 import math
+import threading
 import time
 
 import rclpy
@@ -84,7 +85,11 @@ class ImuNode(Node):
         self.last = None
         self.last_t = None
         self.count = 0
-        self.create_timer(0.005, self._poll)
+        # A thread that sleeps until the reader has a new frame (~50 a second), not a 200 Hz timer asking for one:
+        # the timer alone took a third of a core (12/14).
+        self._closing = False
+        self._reading = threading.Thread(target=self._read, daemon=True, name="imu_publish")
+        self._reading.start()
 
     def _measure_bias(self, seconds: float, wait_s: float) -> tuple[float, float, float]:
         """Gyro bias (rad/s, car axes) from the first `seconds` the car stands still within `wait_s`; zero (and a
@@ -126,6 +131,11 @@ class ImuNode(Node):
             self.get_logger().warn(f"the car started tilted (roll {math.degrees(roll0):+.1f} pitch "
                                    f"{math.degrees(pitch0):+.1f} deg): level taken as 0")
         return mean[0] * DEG, mean[1] * DEG, mean[2] * DEG
+
+    def _read(self) -> None:
+        while rclpy.ok() and not self._closing:
+            if self.imu.wait_new(0.5) is not None and not self._closing:
+                self._poll()
 
     def _poll(self) -> None:
         s = self.imu.latest()
@@ -185,6 +195,8 @@ class ImuNode(Node):
             self.pub_temp.publish(temp)
 
     def destroy_node(self) -> bool:
+        self._closing = True
+        self._reading.join(timeout=1.0)
         self.imu.close()
         return super().destroy_node()
 

@@ -7,8 +7,10 @@ pose as gimbal_mount.car_T_camera), so any pan works and the left/right cameras 
 pictures are only taken with the gimbal settled, and /joint_states (10 Hz) is often older than the picture.
 
 Each camera is looked at `max_rate_hz` times a second at most (2: a 1280 x 960 CSI picture takes two detections, raw
-and rectified; three cameras at 5 a second took 1.5 cores), and subscribed best effort (the sensor-data QoS): pictures
-it has no time for are dropped instead of holding the cameras back.
+and rectified; three cameras at 5 a second took 1.5 cores). Subscribed reliable, keeping only the latest picture
+(`reliable_images`; false: best effort, the sensor-data QoS): a picture is many UDP fragments and best effort loses the
+whole picture with any one of them (12/11: the front camera's 5 a second came 0.5 a second); pictures it has no time
+for are still dropped, the newest one waits.
 
 Skipped: pictures taken while the gimbal is still moving (`settle_s` after a pan or tilt change: the servo arrives
 later than the command) and while the car turns faster than `max_turn_dps` (smeared).
@@ -40,7 +42,7 @@ from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
 from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Image, Imu, JointState
@@ -94,6 +96,9 @@ class TagLocalizer(Node):
         self.settle = float(self.declare_parameter("settle_s", 0.6).value)
         self.max_turn = math.radians(float(self.declare_parameter("max_turn_dps", 30.0).value))
         self.period = 1.0 / float(self.declare_parameter("max_rate_hz", 2.0).value)
+        # Reliable: a picture is many UDP fragments (CSI 3.7 MB ~60), and best effort drops the whole picture for one
+        # lost fragment (12/11: front camera 5 pictures in 10 s best effort, 43 reliable).
+        self.reliable = bool(self.declare_parameter("reliable_images", True).value)
         self.reset_sigma = float(self.declare_parameter("reset_sigma", REJECT_SIGMA).value)
         self.reset_count = int(self.declare_parameter("reset_count", 3).value)
 
@@ -108,10 +113,18 @@ class TagLocalizer(Node):
         self.joints: dict[str, float] = {}
         self.joint_moved = -1e9          # s (ROS time) of the last gimbal pan/tilt change
         self.gz = 0.0
+        # The joint fit lets the car stand tilted (kept near the IMU's tilt) and a little off the floor's height, as the
+        # car's tools do (scene_capture: ArucoLocalizer.fuse(tilt=...)). 12/14: 18 cm from a tag the flat fit was 3-4 cm
+        # and 6 deg off (29 px, refused there; elsewhere just under the limit it was taken: the lap's 4-5 cm), the
+        # tilted fit 0.6 cm off at 1 px. False: flat, as before.
+        # The IMU's tilt is already in the camera's TF (imu_node tilt_tf: base_footprint -> base_link, the start's level
+        # taken off), so the fit's tilt is kept near none beyond it.
+        self.fit_tilt = bool(self.declare_parameter("fit_tilt", True).value)
         self.last_done: dict[str, float] = {}
         self.map_T_odom = None           # 3x3, planar
         self.pending = None              # (picture time, map_T_base 3x3) waiting for odom at that time
         self.count = self.used = 0
+        self.got: dict = {}              # pictures received per camera (last 30 s), whether looked at or not
         self.filter_var = (0.0, 0.0, 0.0)  # x, y, yaw variance of the Kalman filter's estimate
         self.strays: list = []           # (map_T_odom 3x3, sigma m, sigma rad) of poses the filter would not take
         self.checks: list = []           # tag poses waiting for TF (map and odom) to reach their picture's time
@@ -120,10 +133,10 @@ class TagLocalizer(Node):
             self.pub_reset = self.create_publisher(PoseWithCovarianceStamped, "set_pose", 1)
             self.create_subscription(Odometry, "odometry/filtered", self._on_filtered, 5)
         self.create_subscription(JointState, "joint_states", self._on_joints, 10)
-        self.create_subscription(Imu, "imu/data", lambda m: setattr(self, "gz", m.angular_velocity.z), 20)
+        self.create_subscription(Imu, "imu/data", self._on_imu, 20)
+        images = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE) if self.reliable else qos_profile_sensor_data
         for role in self.roles:
-            self.create_subscription(Image, f"camera/{role}/image_raw", lambda m, r=role: self._on_image(r, m),
-                                     qos_profile_sensor_data)
+            self.create_subscription(Image, f"camera/{role}/image_raw", lambda m, r=role: self._on_image(r, m), images)
         self.create_timer(0.05, self._republish)
         self.create_timer(30.0, self._report)
         self.get_logger().info(f"tags from {', '.join(self.roles)}; map -> odom "
@@ -138,7 +151,11 @@ class TagLocalizer(Node):
                 self.joint_moved = Time.from_msg(msg.header.stamp).nanoseconds * 1e-9
             self.joints[name] = pos
 
+    def _on_imu(self, m: Imu) -> None:
+        self.gz = m.angular_velocity.z
+
     def _on_image(self, role: str, msg: Image) -> None:
+        self.got[role] = self.got.get(role, 0) + 1
         t = Time.from_msg(msg.header.stamp)
         ts = t.nanoseconds * 1e-9
         if ts - self.last_done.get(role, -1e9) < self.period:
@@ -161,7 +178,7 @@ class TagLocalizer(Node):
         if msg.encoding == "rgb8":
             frame = frame[..., ::-1]
         fixes = [f for f in self.loc.observe(role, frame)[0] if f.usable]
-        joint = self.loc.fuse(fixes, ts) if fixes else None
+        joint = self.loc.fuse(fixes, ts, tilt=(0.0, 0.0) if self.fit_tilt else None) if fixes else None
         if joint is None:
             return
         self.used += 1
@@ -285,8 +302,11 @@ class TagLocalizer(Node):
 
     def _report(self) -> None:
         resets = f", {self.resets} filter resets" if not self.publish_tf else ""
-        self.get_logger().info(f"last 30 s: {self.count} pictures looked at, {self.used} with a pose{resets}")
+        got = ", ".join(f"{r} {self.got.get(r, 0)}" for r in self.roles)
+        self.get_logger().info(f"last 30 s: received {got} ({'reliable' if self.reliable else 'best effort'}); "
+                               f"{self.count} looked at, {self.used} with a pose{resets}")
         self.count = self.used = self.resets = 0
+        self.got = {}
 
 
 def main() -> None:

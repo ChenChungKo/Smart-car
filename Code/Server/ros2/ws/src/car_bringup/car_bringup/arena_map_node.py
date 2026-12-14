@@ -9,6 +9,11 @@ Parameter `map_yaml`: that file; "latest" (default) = the newest explore-*/map.y
 
 /arena_markers (visualization_msgs/MarkerArray, transient local): the four walls (5 cm thick, 15 cm high, the colours
 of the arena), the wall tags as printed (their real ArUco pattern on white paper) with their ids, and the home pose.
+Both are sent once: rviz2 takes them transient local (sending them again made it rebuild them every time).
+
+/track (nav_msgs/Path, transient local): where the Kalman filter (/odometry/filtered) has had the car, a point every TRACK_STEP_M or
+TRACK_STEP_DEG, the last TRACK_KEEP; sent at most TRACK_HZ times a second. One line in rviz2, much lighter than an
+Odometry display keeping hundreds of arrows.
 """
 from __future__ import annotations
 
@@ -20,7 +25,8 @@ import cv2
 import numpy as np
 import rclpy
 from geometry_msgs.msg import Point, Quaternion
-from nav_msgs.msg import OccupancyGrid
+from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import OccupancyGrid, Odometry, Path as PathMsg
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
@@ -32,11 +38,18 @@ WALL_T, WALL_H = 0.05, 0.15
 BLUE, GREY = (0.1, 0.45, 0.9), (0.28, 0.28, 0.3)   # the arena's blue foam and dark grey walls; opaque (see-through ones
                                                      # washed out over the map and the dark background)
 WALL_CELL = 0.01
+TRACK_STEP_M, TRACK_STEP_DEG = 0.01, 3.0
+TRACK_KEEP = 3000
+TRACK_HZ = 2.0
 
 
 def latest_map() -> Path | None:
     found = sorted((CAR_DIR / "route_follow_debug" / "scene").glob("explore-*/map.yaml"))
     return found[-1] if found else None
+
+
+def _yaw(q) -> float:
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
 
 
 def yaw_q(yaw: float) -> Quaternion:
@@ -62,7 +75,13 @@ class ArenaMap(Node):
             self.get_logger().info(f"map: {path}")
         self.markers = self._markers()
         self._publish()
-        self.create_timer(5.0, self._publish)        # also for late subscribers that are not transient local
+
+        self.track = PathMsg()
+        self.track.header.frame_id = self.frame
+        self.track_new = False
+        self.pub_track = self.create_publisher(PathMsg, "track", latched)       # rviz2 opened later gets it at once
+        self.create_subscription(Odometry, "odometry/filtered", self._on_filtered, 5)
+        self.create_timer(1.0 / TRACK_HZ, self._send_track)
 
     def _load(self, yaml_path: Path) -> OccupancyGrid | None:
         try:
@@ -185,6 +204,28 @@ class ArenaMap(Node):
         if hasattr(dictionary, "generateImageMarker"):             # OpenCV >= 4.7
             return dictionary.generateImageMarker(tag_id, 6)
         return cv2.aruco.drawMarker(dictionary, tag_id, 6)
+
+    def _on_filtered(self, msg: Odometry) -> None:
+        p = msg.pose.pose
+        if self.track.poses:
+            q = self.track.poses[-1].pose
+            dyaw = (math.degrees(_yaw(p.orientation) - _yaw(q.orientation)) + 180.0) % 360.0 - 180.0
+            if math.hypot(p.position.x - q.position.x, p.position.y - q.position.y) < TRACK_STEP_M \
+                    and abs(dyaw) < TRACK_STEP_DEG:
+                return
+        pose = PoseStamped()
+        pose.header = msg.header
+        pose.header.frame_id = self.frame
+        pose.pose = p
+        self.track.poses.append(pose)
+        del self.track.poses[:-TRACK_KEEP]
+        self.track_new = True
+
+    def _send_track(self) -> None:
+        if self.track_new:
+            self.track.header.stamp = self.get_clock().now().to_msg()
+            self.pub_track.publish(self.track)
+            self.track_new = False
 
     def _publish(self) -> None:
         stamp = self.get_clock().now().to_msg()

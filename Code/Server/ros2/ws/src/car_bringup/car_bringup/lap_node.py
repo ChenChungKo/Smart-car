@@ -1,0 +1,742 @@
+"""Laps over the ramp as a ROS action: /lap (car_interfaces/action/Lap).
+
+tools/ramp_lap.py's Lap with its way round and its checks unchanged: the stored map (route_follow_debug/lap_map),
+body_plan.py's planner for the car's outline, one leg driven, where the car is, the way found again; in front of the
+ramp it aligns itself on the ramp's centre line, then drives up, over and down. Only the hardware goes through ROS
+instead of the car's own drivers:
+  turns, moves         /turn, /drive (motion_node: the same stops as the tool's Car)
+  where it is          /odometry/filtered, the Kalman filter of odometry, the gyro and the tags the gimbal and both CSI
+                       cameras see (tag_localizer). After a move the car stands SETTLE_S and takes the filter's pose
+                       if it is sure enough (POSE_SIGMA_M, YAW_SIGMA_DEG). If it is not, the walls' echoes give what
+                       they can (as the tool does), and else the gimbal looks round (LOOK_PANS) so the filter gets
+                       tags. A pose further than the tool's JUMP_M / JUMP_DEG from where the move should have ended is
+                       not believed: the lap stops.
+  the ultrasonic       /ultrasonic, turned with /gimbal/pan_deg
+  the ramp's foot      the front camera's picture (camera/front/image_raw), ahead.edge_behind as the tool does
+  the battery          /battery (the tool's MIN_BATTERY_V)
+Not as the tool (yet): nothing is added to the map on the way (where the tool looks round to map more when it finds
+no way, this only looks for tags); the drive speed is not learned from the tags; no buzzer.
+
+    ros2 action send_goal /lap car_interfaces/action/Lap "{laps: 1, dry_run: true}"      # plans only, nothing moves
+    ros2 action send_goal /lap car_interfaces/action/Lap "{laps: 3}" --feedback         # armed:=true, car at the ramp
+
+rviz: /lap/plan (nav_msgs/Path) the way it means to go, /lap/goal (PoseStamped) where to, /lap/trail where it stood,
+/lap/ramp (MarkerArray) the ramp as this node is told it (ramp_line_m, ramp_feet_m, ramp_width_m: given by hand, not
+seen) and the straight drive over it.
+Each run writes console.log and trail.json in ws/log/lap/<time>/ (the container's /ws/log/lap), and a lap that drives
+also bag/, a rosbag of what the car measured and decided (bag_recorder.py; no pictures; parameter record_bag).
+"""
+from __future__ import annotations
+
+import json
+import math
+import threading
+import time
+from pathlib import Path
+
+import rclpy
+from car_interfaces.action import Drive, Lap, Turn
+from geometry_msgs.msg import Point, PoseStamped
+from nav_msgs.msg import Odometry, Path as PathMsg
+from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import BatteryState, Image, Range
+from std_msgs.msg import Float64
+from visualization_msgs.msg import Marker, MarkerArray
+
+from car_bringup.bag_recorder import BagRecorder
+from car_bringup.car_server import CAR_DIR, car_nav, tool
+
+rl = tool("ramp_lap")                # puts Code/Server/tools on sys.path itself (this node's own process)
+import explore_map as em             # noqa: E402
+import ramp_test as rt               # noqa: E402
+import stop_map as sm                # noqa: E402
+from ramp_track import AXLE_M        # noqa: E402
+from route_common import SONIC_ARM_M, SONIC_PIVOT_M  # noqa: E402
+
+SETTLE_S = 1.0                       # standing after a move before the filter is asked (tags: 2 pictures a second)
+POSE_SIGMA_M, YAW_SIGMA_DEG = 0.035, 3.0      # the filter is believed when its 1 sigma is within these: the tool's
+                                              # THERE_M (12/11: standing in front of the ramp it stays 2.7-3.1 cm)
+FILTER_STALE_S = 1.0
+LOOK_PANS = (-90.0, -45.0, 0.0, 45.0, 90.0)   # the tool's look
+ALIGN_STRAFES = 4                    # strafes onto the line at most (12/14: a strafe plus the echo is good to ~1.5 cm, the
+                                     # line wants 1 cm: two were not always enough)
+NEAR_TAG_M = (0.12, 0.60)            # glance: wall tags this near the gimbal camera (gimbal 1 sigma 2.4 cm within 0.5 m;
+                                     # nearer than 12 cm a 10 cm tag fills the picture)
+TAG_FACE_DEG = 60.0                  # ... seen this far off face-on at most (aruco_localizer max_view_deg 65)
+TAG_IN_VIEW_DEG = 25.0               # ... this far off the camera's axis at most (the gimbal camera sees ~±30 deg across)
+GLANCE_PANS = 2
+LOOK_AGAIN = object()                # align: the filter and the echo disagree; look round for nearer tags and start again
+NEARER_M = 0.002                     # a correction may bring a body already nearer a wall than ALIGN_GAP_M this much nearer
+LOOK_DWELL_S = 1.5                   # at each: the gimbal settles (0.6 s), then pictures at 2 a second
+SONIC_WINDOW_S = 0.6                 # echoes gathered for one reading (/ultrasonic comes 10 times a second)
+OVER_M = 1.30                        # the drive over the ramp: at most this far (ramp_lap)
+OVER_SONIC_M = 0.12                  # ... the ultrasonic stopping it this near (ramp_test.drive's sonic_stop)
+UP = math.pi / 2
+
+
+class Cancelled(rl.Trouble):
+    pass
+
+
+def yaw_of(q) -> float:
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+class RosRig:
+    """What Lap, ramp_test.right_wall_x and Lap.exit_y ask of the tool's Rig: the gimbal's pan and the ultrasonic."""
+
+    def __init__(self, node: "LapNode"):
+        self.node = node
+        self.pan_deg = None
+
+    def point(self, pan: float) -> None:
+        self.pan_deg = float(pan)
+        self.node.pan_pub.publish(Float64(data=float(pan)))
+
+    def sonic(self) -> list[float]:
+        """The echoes (cm) that come within SONIC_WINDOW_S from now."""
+        return self.node.echoes_for(SONIC_WINDOW_S)
+
+
+class RosCar:
+    """What Lap and the alignment ask of the tool's Car, through /turn and /drive."""
+
+    def __init__(self, node: "LapNode"):
+        self.node = node
+        self.body_half = (sm.BODY[0] / 2.0, sm.BODY[1] / 2.0)
+
+    def turn(self, angle: float) -> float:
+        """By `angle` rad (+ = left); returns what the gyro measured (rad). Less than the tool's HEADING_OK_DEG: none."""
+        if abs(math.degrees(angle)) < em.HEADING_OK_DEG:
+            return 0.0
+        r = self.node.call(self.node.turn_client, Turn.Goal(angle_deg=math.degrees(angle)), f"turn {math.degrees(angle):+.0f} deg")
+        if r.why:
+            raise rl.Trouble(f"turn: {r.why}")
+        return math.radians(r.turned_deg)
+
+    def slide(self, way: str, d: float, half, rise_by: float | None = None) -> tuple[float, float, str | None]:
+        """As the tool's Car.slide: (m moved, heading change rad, why it stopped early). The ultrasonic stops it SONIC_EXTRA_M
+        before the move's end, from the body's side as `half` has it (the alignment takes the right side in)."""
+        gap = -1.0
+        if way != "back":
+            i = 0 if way == "forward" else 1
+            gap = em.SONIC_EXTRA_M - (self.body_half[i] - half[i])
+        goal = Drive.Goal(way=way, distance_m=float(d), sonic_gap_m=float(gap))
+        if rise_by is not None:
+            goal.onto_slope, goal.rise_by_m = True, float(rise_by)
+        r = self.node.call(self.node.drive_client, goal, f"{way} {d * 100:.0f} cm")
+        return r.moved_m, math.radians(r.turned_deg), (r.why or None)
+
+    def over(self, aim: float):
+        """Up, over and down the ramp, the heading `aim` rad left of the start's held; Drive.Result."""
+        face = self.body_half[0] - SONIC_PIVOT_M - SONIC_ARM_M
+        goal = Drive.Goal(way="forward", distance_m=OVER_M, sonic_gap_m=OVER_SONIC_M - face, onto_slope=True,
+                          until_level=True, aim_deg=math.degrees(aim))
+        return self.node.call(self.node.drive_client, goal, "over the ramp")
+
+    def learn(self, asked: float, measured: float) -> str:
+        if asked < 0.10:
+            return ""
+        return f"the filter measured {measured * 100:.1f} cm of {asked * 100:.1f} (odometry's speed is left as it is)"
+
+    def stop(self) -> None:
+        self.node.stop_wheels()
+
+
+def cpu_state() -> str:
+    """The CPU's clock now (lowest core) and temperature, from /sys (the container sees the Pi's)."""
+    try:
+        mhz = min(int(Path(f"/sys/devices/system/cpu/cpu{k}/cpufreq/scaling_cur_freq").read_text()) for k in range(4)) // 1000
+        top = int(Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq").read_text()) // 1000
+        temp = int(Path("/sys/class/thermal/thermal_zone0/temp").read_text()) / 1000.0
+        return f"CPU {mhz}/{top} MHz, {temp:.0f} C"
+    except (OSError, ValueError):
+        return "CPU clock unknown"
+
+
+class RosLive:
+    """Lap's live window hooks -> rviz topics and the action's feedback."""
+
+    def __init__(self, node: "LapNode"):
+        self.node = node
+
+    def map(self, *_args) -> None:
+        pass                         # the map: arena_map with map:=<lap_map>/map.yaml
+
+    def put(self, pose=None, trail=None, goal=None, path=None, **_more) -> None:
+        n = self.node
+        if trail is not None:
+            n.trail_pub.publish(n.path_msg(trail))
+        if path is not None:
+            n.plan_pub.publish(n.path_msg(([pose] if pose is not None and path else []) + list(path)))
+        if goal is not None:
+            n.goal_pub.publish(n.pose_msg(goal))
+        if pose is not None:
+            n.feedback(pose=pose)
+
+    def doing(self, text: str, why: str | None = None) -> None:
+        self.node.feedback(doing=text)
+
+
+class RosLap(rl.Lap):
+    """ramp_lap.Lap; what it measures through ROS (module text)."""
+
+    def __init__(self, node: "LapNode", mapper, root: Path, ramp: dict, say):
+        self.node = node
+        super().__init__(RosRig(node), RosCar(node), mapper, None, root, ramp, say, RosLive(node))
+
+    # ------------------------------------------------------------------ where it is
+    def filter_pose(self, what: str) -> bool:
+        """The filter's pose if it is sure enough; True if taken."""
+        got = self.node.filtered()
+        if got is None:
+            self.say(f"  {what}: the Kalman filter has nothing (is tag_localizer / ekf running?)")
+            return False
+        x, y, yaw, sxy, syaw = got
+        if sxy > POSE_SIGMA_M or math.degrees(syaw) > YAW_SIGMA_DEG:
+            self.say(f"  {what}: the filter is not sure (1 sigma {sxy * 100:.1f} cm, {math.degrees(syaw):.1f} deg)")
+            return False
+        if self.pose is not None and self.far((x, y, yaw)):
+            raise rl.Trouble(f"{what}: the filter puts it at ({x * 100:.0f},{y * 100:.0f}) {math.degrees(yaw):+.0f} deg, the "
+                             f"move should have ended at ({self.pose[0] * 100:.0f},{self.pose[1] * 100:.0f}) "
+                             f"{math.degrees(self.pose[2]):+.0f}")
+        if self.pose is None:
+            self.pose = (x, y, yaw)
+        self.take((x, y, yaw), what, f"Kalman filter, 1 sigma {sxy * 100:.1f} cm {math.degrees(syaw):.1f} deg")
+        return True
+
+    def where(self, what: str) -> None:
+        """After a move: the filter; else the gimbal turned to the nearest wall tags the map says it can see from here;
+        else the walls' echoes (the tool's way, one axis dead reckoned for a few moves); else the gimbal looks round."""
+        self.doing("停下來定位：等卡爾曼濾波器收到標籤")
+        self.node.sleep(SETTLE_S)
+        if self.filter_pose(what):
+            self.unsure = 0
+            return
+        if self.glance(what):
+            self.unsure = 0
+            return
+        axes = self.echoes(what)
+        if 1 not in axes and 0 in axes and self.ramp_foot():
+            axes.add(1)
+        if axes == {0, 1}:
+            self.unsure = 0
+            return
+        if axes and self.unsure < rl.MAX_UNSURE:
+            self.unsure += 1
+            return
+        self.look(what)
+        self.unsure = 0
+
+    def tag_pans(self, pose) -> list[float]:
+        """The LOOK_PANS from which the gimbal camera, at `pose`, sees a wall tag within NEAR_TAG_M (face on enough,
+        within TAG_IN_VIEW_DEG of where it looks), the nearest tag's first. arena_map.json's tags; nothing about this
+        arena."""
+        x, y, yaw = pose
+        cx, cy = x + self.node.gimbal_fwd * math.cos(yaw), y + self.node.gimbal_fwd * math.sin(yaw)
+        best: dict[float, float] = {}
+        for t in self.node.tags:
+            tx, ty = float(t["center_m"][0]), float(t["center_m"][1])
+            d = math.hypot(tx - cx, ty - cy)
+            if not NEAR_TAG_M[0] <= d <= NEAR_TAG_M[1]:
+                continue
+            if abs(em.wrap(math.atan2(cy - ty, cx - tx) - math.radians(float(t["facing_deg"])))) > math.radians(TAG_FACE_DEG):
+                continue
+            bearing = math.atan2(ty - cy, tx - cx)
+            for pan in LOOK_PANS:
+                if abs(em.wrap(bearing - yaw - math.radians(pan))) <= math.radians(TAG_IN_VIEW_DEG):
+                    best[pan] = min(best.get(pan, d), d)
+        return [pan for pan, _d in sorted(best.items(), key=lambda kv: kv[1])]
+
+    def glance(self, what: str) -> bool:
+        """The filter not sure after a move: the gimbal turned to (at most GLANCE_PANS of) the pans tag_pans gives for
+        the pose the move should have ended at, then the filter again. 12/14: in the strip behind the ramp the gimbal
+        ahead faces a wall too near for any tag, and the echoes' pose (2 cm off) sent it planning again three times
+        (10 s each); a tag 18-20 cm off at pan +30..+90 put it within 1.5 cm."""
+        pans = self.tag_pans(self.pose)[:GLANCE_PANS] if self.pose is not None else []
+        if not pans:
+            return False
+        self.doing("停下來定位：雲台轉向最近的標籤")
+        for pan in pans:
+            self.rig.point(pan)
+            self.node.sleep(LOOK_DWELL_S)
+        self.rig.point(0.0)
+        self.node.sleep(SETTLE_S)
+        return self.filter_pose(f"{what}, glanced at pan {', '.join(f'{p:+.0f}' for p in pans)}")
+
+    def look(self, what: str, far_gate: float | None = None) -> None:
+        """The gimbal turned through LOOK_PANS so the filter gets tags; then its pose."""
+        self.doing("停下來定位：雲台轉 5 個角度找牆上的標籤")
+        for pan in LOOK_PANS:
+            self.rig.point(pan)
+            self.node.sleep(LOOK_DWELL_S)
+        self.rig.point(0.0)
+        self.node.sleep(SETTLE_S)
+        if self.filter_pose(what + ", looked round"):
+            self.unsure = 0
+            return
+        if self.retreat():                           # the way it came, where it did see some
+            self.look(what + ", back where it came from")
+            raise rl.NoWay(f"{what}: no tags to be seen there")
+        raise rl.Trouble(f"{what}: the filter is not sure where it is, even after looking round")
+
+    def find_way(self, goal, t0: float, looked: bool):
+        """The tool's, with how fast the Pi ran meanwhile (12/11: the same plan took 13-16 s in the lab, 4-5 s on the
+        bench: the CPU slowed (heat, the supply) or busy?)."""
+        out = super().find_way(goal, t0, looked)
+        self.say(f"  ({cpu_state()} after planning)")
+        return out
+
+    def sweep(self, what: str) -> None:
+        """The tool looks round to add to its map; here the map stays as stored (phase 3): only where it is."""
+        self.look(what)
+        self.swept = self.pose
+
+    def ramp_foot(self) -> bool:
+        """As the tool's: y from the ramp's foot in the front camera's picture."""
+        from ahead import edge_behind
+        from scene_capture import steady_pair
+        if self.ramp is None or abs(math.degrees(em.wrap(self.pose[2] - UP))) > rl.FACE_DEG or self.pose[1] > self.ramp["feet"][0]:
+            return False
+        line, half, foot_y = self.ramp["line"], self.ramp["width"] / 2.0, self.ramp["feet"][0]
+        try:
+            img = steady_pair(self.node.front_after)[0]
+        finally:
+            self.node.front_off()
+        y = edge_behind(self.fcam, img, self.pose, line - half + 0.01, line + half - 0.025, foot_y)
+        if y is None:
+            return False
+        if abs(y - self.pose[1]) > rl.ECHO_JUMP_M:
+            raise rl.Trouble(f"the ramp's foot puts it at y = {y * 100:.1f}, it should be at {self.pose[1] * 100:.1f} cm")
+        self.pose = (self.pose[0], y, self.pose[2])
+        self.at(f"the ramp's foot {(foot_y - y - self.half[0]) * 100:.1f} cm before the nose")
+        return True
+
+    # ------------------------------------------------------------------ the ramp
+    def room(self, to, now) -> bool:
+        """A correction from pose `now` to pose `to` keeps the body ALIGN_GAP_M from every wall, or, where it already
+        stands nearer than that, brings it no nearer (put down close behind it, a slide along the back wall is fine)."""
+        from wall_fix import wall_gap
+        return wall_gap(to, self.arena, self.half) >= min(rt.ALIGN_GAP_M, wall_gap(now, self.arena, self.half) - NEARER_M)
+
+    def align(self) -> float | None:
+        """ramp_test.align through ROS: where it is from the filter (looking round if it must), the heading turned square
+        if more than ALIGN_TURN_DEG off, then the echo off the right wall alone brings it onto the line. Returns the
+        heading still off (rad, + = left of +90 deg) once on it, else None.
+
+        Where the filter and the right wall's echo disagree, the gimbal looks round once (the filter then has the
+        nearest tags, which weigh most) and it starts again; only a second disagreement stops it. 12/14: put down in
+        front of the ramp, the gimbal ahead saw only tags 1.5 m off and the CSI cameras none near: the filter was 5 cm
+        off the echo."""
+        self.rig.point(0.0)
+        self.pose = None
+        self.node.sleep(SETTLE_S)
+        if not self.filter_pose("in front of the ramp"):
+            self.look("in front of the ramp")
+        out = self._align(looked=False)
+        if out is not LOOK_AGAIN:
+            return out
+        self.say("  looking round for nearer tags, then again")
+        self.pose = None
+        self.look("in front of the ramp")
+        out = self._align(looked=True)
+        return None if out is LOOK_AGAIN else out
+
+    def _align(self, looked: bool):
+        x, y, yaw = self.pose
+        line = self.ramp["line"]
+        side, off = x - line, em.wrap(yaw - UP)
+        self.say(f"  {side * 100:+.1f} cm right of the line, heading {math.degrees(off):+.1f} deg off")
+        if abs(side) > rt.ALIGN_MAX_M or abs(math.degrees(off)) > rt.ALIGN_MAX_DEG:
+            if not looked:
+                return LOOK_AGAIN
+            self.say("  too far off to correct here: not put in front of the ramp?")
+            return None
+        if abs(math.degrees(off)) > rt.ALIGN_TURN_DEG:
+            if not self.room((x, y, UP), (x, y, yaw)):
+                self.say("  no room to turn")
+                return None
+            turned = self.car.turn(-off)
+            off += turned
+            self.say(f"  turned {math.degrees(turned):+.1f} deg, {math.degrees(off):+.1f} off now")
+            if abs(math.degrees(off)) > rt.ALIGN_TURN_DEG:
+                self.say("  the turn did not bring it straight")
+                return None
+        for n in range(ALIGN_STRAFES + 1):
+            at = rt.right_wall_x(self.rig, UP + off, self.arena)
+            if at is None or abs(at - x) > rt.ALIGN_ECHO_M:
+                self.say(f"  the right wall's echo puts it at {'nothing' if at is None else format(at * 100, '.1f') + ' cm'}, "
+                         f"not {x * 100:.1f}")
+                return LOOK_AGAIN if not looked and n == 0 and at is not None else None
+            x, side = at, at - line
+            self.stands_at(x, y, UP + off)
+            self.say(f"  right wall: x={x * 100:.1f} cm, {side * 100:+.1f} cm right of the line, heading {math.degrees(off):+.1f} deg off")
+            if abs(side) <= rt.ALIGN_M:
+                return off
+            if n == ALIGN_STRAFES:
+                break
+            if not self.room((line, y, UP + off), (x, y, UP + off)):
+                self.say("  the correction would bring it too near a wall")
+                return None
+            way = "left" if side > 0 else "right"
+            self.rig.point(90.0 if way == "left" else -90.0)
+            less = em.SONIC_EXTRA_M - rt.ALIGN_GAP_M if way == "right" else 0.0
+            done, dyaw, why = self.car.slide(way, abs(side), (self.half[0], self.half[1] - less))
+            self.say(f"  strafed {way} {done * 100:.1f} cm (asked {abs(side) * 100:.1f})" + (f"; STOPPED: {why}" if why else ""))
+            x += -done if way == "left" else done
+            off += dyaw
+        self.say(f"  not on the line after {ALIGN_STRAFES} strafes")
+        return None
+
+    def run(self) -> None:
+        """One lap: aligned in front of the ramp, over it, the way round back to its front (the tool's Lap.run)."""
+        self.doing("找出自己的位置，對準坡道中心線")
+        self.show(goal=None, path=[])
+        self.moves.clear()
+        rest = self.align()
+        if rest is None:
+            raise rl.Trouble("not aligned")
+        self.rig.point(0.0)
+        self.node.sleep(1.0)
+        self.doing("開過坡道")
+        self.show(path=[[self.ramp["line"], (self.ramp["feet"][1] or self.arena[1] - 2 * self.half[0]) + AXLE_M, UP]])
+        r = self.car.over(-rest)
+        self.say(f"  ramp: {r.moved_m * 100:.0f} cm, phase {r.phase}, up {r.went_up}, down {r.went_down}"
+                 + (f"; stopped: {r.why}" if r.why else ""))
+        if not (r.went_up and r.went_down) or (r.why and not r.why.startswith("ultrasonic")):
+            raise rl.Trouble("it is not over the ramp" + (f" ({r.why})" if r.why else ""))
+        self.pose = (self.ramp["line"], self.exit_y(), UP + rest + math.radians(r.turned_deg))
+        self.unsure = self.stops = 0
+        self.where("over the ramp")
+        self.go_to((self.ramp["line"] - rl.ENTRY_SHORT_M, self.entry_y(), UP))
+        self.rig.point(0.0)
+        self.before_foot()
+
+    def laps(self, count: int, _beep=None) -> int:
+        for k in range(1, count + 1):
+            v = self.node.battery_v()
+            self.say(f"\nlap {k} of {count}, battery {v} V")
+            if v is None or v < em.MIN_BATTERY_V:
+                raise rl.Trouble("the battery is low (or no /battery: the car board is off)")
+            t0 = time.monotonic()
+            self.node.lap_no = k
+            self.doing(f"第 {k} 圈開始")
+            self.run()
+            self.say(f"lap {k} done in {time.monotonic() - t0:.0f} s")
+        self.say("all laps done")
+        return count
+
+
+class LapNode(Node):
+    def __init__(self) -> None:
+        super().__init__("lap_node")
+        default_map = str(CAR_DIR / "route_follow_debug" / "lap_map")
+        self.map_dir = Path(str(self.declare_parameter("map_dir", default_map).value))
+        line = float(self.declare_parameter("ramp_line_m", 1.27).value)
+        feet = [float(v) for v in self.declare_parameter("ramp_feet_m", [0.365, 1.11]).value]
+        width = float(self.declare_parameter("ramp_width_m", rl.RAMP_WIDTH_M).value)
+        self.log_dir = Path(str(self.declare_parameter("log_dir", "/ws/log/lap").value))
+        self.record_bag = bool(self.declare_parameter("record_bag", True).value)
+        self.ramp = dict(line=line, width=width, feet=feet)
+        arena_json = json.loads((CAR_DIR / "arena_map.json").read_text(encoding="utf-8"))
+        self.arena = tuple(float(v) for v in arena_json["arena_size_m"])
+        self.tags = arena_json["tags"]
+        self.gimbal_fwd = float(car_nav().get("gimbal_tags", {}).get("pivot_x_m", 0.09))   # the pan axis ahead of the centre
+        sm.init()
+        self.mapper = rl.load_map(self.map_dir, self.arena)
+
+        self.lock = threading.Lock()
+        self.busy = False
+        self.goal = None
+        self.lap_no = 0
+        self.fb = Lap.Feedback()
+        self.odom = None             # (msg, monotonic)
+        self.echoes: list = []       # (monotonic, cm)
+        self.front = None            # (msg, monotonic)
+        self.battery = None          # (V, monotonic)
+        self.bridge = None
+
+        sensors = MutuallyExclusiveCallbackGroup()
+        self.create_subscription(Odometry, "odometry/filtered", self._on_odom, 10, callback_group=sensors)
+        self.create_subscription(Range, "ultrasonic", self._on_sonic, 20, callback_group=sensors)
+        self.sensors = sensors
+        self.front_sub = None        # only while the ramp's foot is looked for: 1280 x 960 pictures are costly to take in
+        self.create_subscription(BatteryState, "battery", self._on_battery, 2, callback_group=sensors)
+        self.pan_pub = self.create_publisher(Float64, "gimbal/pan_deg", 2)
+        from geometry_msgs.msg import Twist
+        self.cmd_pub = self.create_publisher(Twist, "cmd_vel", 5)
+        self.plan_pub = self.create_publisher(PathMsg, "lap/plan", 2)
+        self.trail_pub = self.create_publisher(PathMsg, "lap/trail", 2)
+        self.goal_pub = self.create_publisher(PoseStamped, "lap/goal", 2)
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.ramp_pub = self.create_publisher(MarkerArray, "lap/ramp", latched)
+        self.ramp_pub.publish(self.ramp_markers())
+        laps = ReentrantCallbackGroup()
+        self.turn_client = ActionClient(self, Turn, "turn", callback_group=laps)
+        self.drive_client = ActionClient(self, Drive, "drive", callback_group=laps)
+        ActionServer(self, Lap, "lap", self._execute, goal_callback=self._accept,
+                     cancel_callback=lambda _g: CancelResponse.ACCEPT, callback_group=laps)
+        self.get_logger().info(f"/lap ready: map {self.map_dir}, ramp line x {line * 100:.1f} cm, feet y "
+                               f"{feet[0] * 100:.1f} .. {feet[1] * 100:.1f} cm")
+
+    # ------------------------------------------------------------------ sensors
+    def _on_odom(self, m: Odometry) -> None:
+        self.odom = (m, time.monotonic())
+
+    def _on_sonic(self, m: Range) -> None:
+        if math.isfinite(m.range):
+            now = time.monotonic()
+            self.echoes.append((now, m.range * 100.0))
+            self.echoes = [e for e in self.echoes if now - e[0] < 5.0]
+
+    def _on_front(self, m: Image) -> None:
+        self.front = (m, time.monotonic())
+
+    def _on_battery(self, m: BatteryState) -> None:
+        self.battery = (float(m.voltage), time.monotonic())
+
+    def filtered(self):
+        """(x, y, yaw, 1 sigma m (the larger axis), 1 sigma yaw rad) from the filter, or None if it is silent."""
+        if self.odom is None or time.monotonic() - self.odom[1] > FILTER_STALE_S:
+            return None
+        m = self.odom[0]
+        p, c = m.pose.pose, m.pose.covariance
+        return (p.position.x, p.position.y, yaw_of(p.orientation), math.sqrt(max(c[0], c[7], 0.0)), math.sqrt(max(c[35], 0.0)))
+
+    def echoes_for(self, seconds: float) -> list[float]:
+        t0 = time.monotonic()
+        self.sleep(seconds)
+        return [cm for t, cm in self.echoes if t >= t0]
+
+    def front_after(self, after: float):
+        """The front camera's first picture received after `after` (time.monotonic), as scene_capture.csi_fresh."""
+        if self.front_sub is None:
+            self.front = None
+            # Reliable: a 3.7 MB picture is ~60 UDP fragments, and best effort drops the whole picture for one lost
+            # fragment (12/11: 5 pictures in 10 s best effort, 43 reliable).
+            reliable = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE)
+            self.front_sub = self.create_subscription(Image, "camera/front/image_raw", self._on_front, reliable,
+                                                      callback_group=self.sensors)
+        end = time.monotonic() + 3.0
+        while time.monotonic() < end:
+            self.check()
+            if self.front is not None and self.front[1] > after:
+                if self.bridge is None:
+                    from cv_bridge import CvBridge
+                    self.bridge = CvBridge()
+                return self.bridge.imgmsg_to_cv2(self.front[0], "bgr8")
+            time.sleep(0.02)
+        raise rl.Trouble("the front camera gives no pictures (csi:=front?)")
+
+    def front_off(self) -> None:
+        if self.front_sub is not None:
+            self.destroy_subscription(self.front_sub)
+            self.front_sub, self.front = None, None
+
+    def battery_v(self):
+        if self.battery is None or time.monotonic() - self.battery[1] > 5.0:
+            return None
+        return round(self.battery[0], 2)
+
+    # ------------------------------------------------------------------ helpers for the lap
+    def check(self) -> None:
+        if self.goal is not None and self.goal.is_cancel_requested:
+            raise Cancelled("cancelled")
+
+    def sleep(self, seconds: float) -> None:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            self.check()
+            time.sleep(min(0.05, max(end - time.monotonic(), 0.0)))
+
+    def call(self, client: ActionClient, goal, what: str):
+        """Send a move to motion_node and wait for it; a cancel of the lap cancels it."""
+        self.check()
+        if not client.wait_for_server(timeout_sec=3.0):
+            raise rl.Trouble(f"{what}: motion_node does not answer")
+        sent = client.send_goal_async(goal)
+        while not sent.done():
+            time.sleep(0.02)
+        handle = sent.result()
+        if not handle.accepted:
+            raise rl.Trouble(f"{what}: motion_node refused it (another move running?)")
+        done = handle.get_result_async()
+        while not done.done():
+            if self.goal is not None and self.goal.is_cancel_requested:
+                handle.cancel_goal_async()
+                while not done.done():
+                    time.sleep(0.02)
+                raise Cancelled("cancelled")
+            time.sleep(0.02)
+        return done.result().result
+
+    def stop_wheels(self) -> None:
+        from geometry_msgs.msg import Twist
+        for _ in range(3):
+            self.cmd_pub.publish(Twist())
+
+    def feedback(self, pose=None, doing: str | None = None) -> None:
+        if self.goal is None:
+            return
+        if pose is not None:
+            self.fb.x_m, self.fb.y_m, self.fb.heading_deg = float(pose[0]), float(pose[1]), math.degrees(float(pose[2]))
+        if doing is not None:
+            self.fb.doing = doing
+        self.fb.lap = self.lap_no
+        self.goal.publish_feedback(self.fb)
+
+    def pose_msg(self, q) -> PoseStamped:
+        m = PoseStamped()
+        m.header.frame_id = "map"
+        m.header.stamp = self.get_clock().now().to_msg()
+        m.pose.position.x, m.pose.position.y = float(q[0]), float(q[1])
+        yaw = float(q[2]) if len(q) > 2 else 0.0
+        m.pose.orientation.z, m.pose.orientation.w = math.sin(yaw / 2.0), math.cos(yaw / 2.0)
+        return m
+
+    def path_msg(self, poses) -> PathMsg:
+        m = PathMsg()
+        m.header.frame_id = "map"
+        m.header.stamp = self.get_clock().now().to_msg()
+        m.poses = [self.pose_msg(q) for q in poses if q is not None]
+        return m
+
+    # ------------------------------------------------------------------ the action
+    def _accept(self, _goal) -> GoalResponse:
+        with self.lock:
+            if self.busy:
+                self.get_logger().warn("lap rejected: one is running")
+                return GoalResponse.REJECT
+            self.busy = True
+        return GoalResponse.ACCEPT
+
+    def _execute(self, goal):
+        result = Lap.Result()
+        self.goal, self.lap_no, self.fb = goal, 0, Lap.Feedback()
+        root = self.log_dir / time.strftime("%Y%m%d-%H%M%S")
+        root.mkdir(parents=True, exist_ok=True)
+        log = open(root / "console.log", "w", encoding="utf-8", buffering=1)
+
+        def say(line: str) -> None:
+            if line.strip():
+                self.get_logger().info(line.strip())
+            log.write(line + "\n")
+
+        lap, rec = None, None
+        try:
+            g = goal.request
+            say(f"/lap: {g.laps} laps" + (", dry run" if g.dry_run else "") + f"; log {root}")
+            if g.dry_run:
+                self._dry_run(say)
+                goal.succeed()
+                return result
+            self.ramp_pub.publish(self.ramp_markers())             # a dry run's line over the ramp away
+            if self.record_bag:
+                rec = BagRecorder(root / "bag", say)
+                rec.start()
+            lap = RosLap(self, self.mapper, root, dict(self.ramp, feet=list(self.ramp["feet"])), say)
+            result.laps_done = lap.laps(max(int(g.laps), 1))
+            goal.succeed()
+        except Cancelled:
+            say("cancelled")
+            result.laps_done, result.why = max(self.lap_no - 1, 0), "cancelled"
+            goal.canceled()
+        except rl.Trouble as exc:
+            say(f"STOPS HERE: {exc}")
+            result.laps_done, result.why = max(self.lap_no - 1, 0), str(exc)
+            goal.abort()
+        except Exception as exc:  # noqa: BLE001  (the lap must end with the wheels stopped, whatever went wrong)
+            say(f"STOPS HERE, error: {exc!r}")
+            self.get_logger().error(f"lap failed: {exc!r}")
+            result.laps_done, result.why = max(self.lap_no - 1, 0), f"error: {exc!r}"
+            goal.abort()
+        finally:
+            self.stop_wheels()
+            self.pan_pub.publish(Float64(data=0.0))
+            if rec is not None:
+                time.sleep(1.0)                                     # the car standing still, in the bag too
+                rec.stop()
+            if lap is not None and lap.trail:
+                (root / "trail.json").write_text(json.dumps([list(q) for q in lap.trail if q is not None]) + "\n", encoding="utf-8")
+            log.close()
+            self.goal = None
+            self.busy = False
+        return result
+
+    def ramp_markers(self, over: bool = False) -> MarkerArray:
+        """The ramp as given by hand (its outline, dashed: assumed, not seen), from the start. With `over` (the dry run,
+        whose plan starts behind the ramp) also the drive over it: from the aligned stand in front of it (the tool's
+        ENTRY_GAP_M before the near foot) straight up to behind it (AXLE_M past the far foot), where the way round
+        starts. Without, that line is taken away: in a lap the plan itself shows the drive over when it comes."""
+        r, out = self.ramp, MarkerArray()
+        line, half, (near, far) = r["line"], r["width"] / 2.0, r["feet"]
+
+        def marker(i: int, kind: int, rgba) -> Marker:
+            m = Marker()
+            m.header.frame_id, m.ns, m.id, m.type, m.action = "map", "lap_ramp", i, kind, Marker.ADD
+            m.pose.orientation.w = 1.0
+            m.color.r, m.color.g, m.color.b, m.color.a = rgba
+            return m
+
+        def pt(x: float, y: float, z: float = 0.02) -> Point:
+            return Point(x=x, y=y, z=z)
+
+        dashes = marker(0, Marker.LINE_LIST, (1.0, 0.85, 0.0, 1.0))
+        dashes.scale.x = 0.006
+        corners = [(line - half, near), (line + half, near), (line + half, far), (line - half, far), (line - half, near)]
+        for (x0, y0), (x1, y1) in zip(corners, corners[1:]):
+            n = max(int(math.hypot(x1 - x0, y1 - y0) / 0.04), 1)          # 2 cm dash, 2 cm gap
+            for k in range(n):
+                a, b = k / n, (k + 0.5) / n
+                dashes.points += [pt(x0 + (x1 - x0) * a, y0 + (y1 - y0) * a), pt(x0 + (x1 - x0) * b, y0 + (y1 - y0) * b)]
+        out.markers.append(dashes)
+
+        drive = marker(1, Marker.LINE_STRIP, (1.0, 0.85, 0.0, 1.0))
+        if over:
+            drive.scale.x = 0.01                                            # as wide as the plan's line
+            drive.points = [pt(line, near - rl.ENTRY_GAP_M - sm.BODY[0] / 2.0, 0.03), pt(line, far + AXLE_M, 0.03)]
+        else:
+            drive.action = Marker.DELETE
+        out.markers.append(drive)
+
+        return out
+
+    def _dry_run(self, say) -> None:
+        """The tool without --arm: the way round from behind the ramp to its front, if every move were exact."""
+        r = self.ramp
+        t0 = time.monotonic()
+        body = rl.body_planner(self.mapper, r)
+        a = (r["line"], r["feet"][1] + AXLE_M, UP)
+        p = body.plan(a, (r["line"] - rl.ENTRY_SHORT_M, r["feet"][0] - rl.ENTRY_GAP_M - sm.BODY[0] / 2.0, UP))
+        if p is None:
+            raise rl.Trouble(f"no way round on the map (room behind the ramp {body.at(*a) * 100:.1f} cm)")
+        say(f"from behind the ramp to its front: {rl.legs_text(p)}; room per leg "
+            + ", ".join(f"{q * 100:.1f}" for q in p["rooms"]) + f" cm; {p['nodes']} nodes, {time.monotonic() - t0:.1f} s")
+        say(f"the ramp as given by hand (not seen): line x {r['line'] * 100:.1f} cm, feet y {r['feet'][0] * 100:.1f} .. "
+            f"{r['feet'][1] * 100:.1f} cm, {r['width'] * 100:.0f} cm wide; over it: straight up, to the level again")
+        self.ramp_pub.publish(self.ramp_markers(over=True))
+        self.plan_pub.publish(self.path_msg([a, *p["poses"]]))
+        self.goal_pub.publish(self.pose_msg(p["poses"][-1] if p["poses"] else a))
+
+
+def main() -> None:
+    rclpy.init()
+    node = LapNode()
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(node)
+    try:
+        executor.spin()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        node.stop_wheels()
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()

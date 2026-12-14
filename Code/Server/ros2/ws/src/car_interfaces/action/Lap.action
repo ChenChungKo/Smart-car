@@ -1,0 +1,15 @@
+# Laps over the ramp (tools/ramp_lap.py through ROS, car_bringup lap_node): from in front of the ramp the car aligns
+# itself on its centre line, drives up, over and down, then finds its way round through the arena back to the ramp's
+# front on the stored map (route_follow_debug/lap_map), `laps` times. Put the car in front of the ramp first.
+# dry_run: nothing moves; the way round from behind the ramp to its front is planned and shown in rviz (/lap/plan).
+int32 laps
+bool dry_run
+---
+int32 laps_done
+string why               # "" = all done; else why it stopped
+---
+int32 lap
+string doing
+float64 x_m              # where it believes it is (the arena: map frame)
+float64 y_m
+float64 heading_deg

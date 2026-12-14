@@ -37,7 +37,7 @@ from obstacle_map import ObstacleMap, lane_report, path_gap, shift_to_clear, spl
 
 SERVER = Path(__file__).resolve().parent
 OUT = SERVER / "lane_scan_debug"
-SONIC_PIVOT_M, SONIC_ARM_M = 0.085, 0.03
+from sonic_mount import SONIC_ARM_M, SONIC_PIVOT_M  # noqa: E402  (car_nav.json "sonic")
 PATH_MARGIN_M = 0.025
 TRUTH_COLOR = (0, 170, 0)
 

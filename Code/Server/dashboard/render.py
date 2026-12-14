@@ -16,7 +16,7 @@ IR_POSITIONS = {
     "wheel_right_rear": (-0.06, -0.085, -90.0),
 }
 WALL_COLORS = {"bottom": (200, 120, 40), "right": (200, 120, 40), "top": (90, 90, 90), "left": (90, 90, 90)}  # BGR: blue, blue, grey, grey
-SONIC_PIVOT_M, SONIC_ARM_M = 0.085, 0.03
+from sonic_mount import SONIC_ARM_M, SONIC_PIVOT_M  # noqa: E402  (car_nav.json "sonic")
 
 
 def body_polygon(x: float, y: float, yaw: float, length: float, width: float) -> np.ndarray:

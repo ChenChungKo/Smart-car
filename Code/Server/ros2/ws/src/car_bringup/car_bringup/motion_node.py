@@ -14,14 +14,17 @@ per-battery value: base_node holds the turn rate with the gyro whatever the batt
 
 Drives: /cmd_vel at the car's calibrated speed (car_nav.json forward_mps / strafe_mps: base_node then gives the wheels
 the very duties the car's tools use) until /odom has the distance (its velocity: the start loss and slopes counted,
-the floor part on a slope); the heading held by the gyro (wz = HOLD_GAIN x error, at most HOLD_MAX_DPS). It stops
+the floor part on a slope); the heading held by the gyro at the start's + aim_deg (wz = HOLD_GAIN x error, at most
+HOLD_MAX_DPS). It stops
 early, as explore_map's Car.slide does, when
   - the ultrasonic (turned the way the car goes: pan 0 / +90 / -90; not backing) has an echo nearer to the body than
     the way still to go + sonic_gap_m;
   - from the floor it tilts onto a slope (|pitch| past ramp_track.SLOPE_DEG for SLOPE_STOP_S), unless onto_slope;
   - onto_slope with rise_by_m: the nose has not risen RISE_DEG within rise_by_m;
   - its roll goes ROLL_STOP_DEG from the start's (a wheel over an edge);
-  - until_level: the car stands level again (ramp_track LEVEL_DEG for LEVEL_S): the way off a slope, done;
+  - until_level: the car stands level on the floor again (ramp_track LEVEL_DEG for LEVEL_S), done: from the floor
+    once it has gone up and down a slope (RampTrack.over: over a ramp), from a slope as soon as it is level (off it).
+    distance_m is then only the most it may go, so the ultrasonic stops it at sonic_gap_m from the body itself;
   - the IMU goes silent, it takes far longer than it should, or the goal is cancelled.
 The ramp phase (floor, up, top, down) follows ramp_track.RampTrack on the pitch.
 
@@ -52,6 +55,7 @@ from std_msgs.msg import Float64
 from car_bringup.car_server import car_nav, tool
 
 ramp = tool("ramp_track")           # RampTrack, SLOPE_DEG, LEVEL_DEG, LEVEL_S
+from sonic_mount import SONIC_ARM_M, SONIC_PIVOT_M  # noqa: E402  (Code/Server/sonic_mount.py: car_nav.json "sonic")
 
 TICK_S = 0.05
 TOL_DEG = 1.0
@@ -69,8 +73,6 @@ SONIC_PAN_S = 0.6                   # ... after the gimbal had to turn to face t
 SLOPE_STOP_S = 0.1
 RISE_DEG = 2.0
 ROLL_STOP_DEG = 6.0
-SONIC_PIVOT_M = 0.085               # the gimbal's pan axis ahead of the car's centre
-SONIC_ARM_M = 0.03                  # the ultrasonic's face ahead of the pan axis
 WAYS = {"forward": (1.0, 0.0, 0.0), "back": (-1.0, 0.0, None), "left": (0.0, 1.0, 90.0), "right": (0.0, -1.0, -90.0)}
 
 
@@ -218,7 +220,7 @@ class MotionNode(Node):
         target = start + g.angle_deg
         t0, limit = time.monotonic(), 2.0 * abs(g.angle_deg) / max(MIN_DPS, 0.5 * top) + 3.0
         err_at_stop, rate_at_stop, why = None, 0.0, ""
-        while abs(target - self.yaw) > TOL_DEG:
+        while True:
             if goal.is_cancel_requested:
                 self.stop()
                 goal.canceled()
@@ -232,7 +234,9 @@ class MotionNode(Node):
                 break
             err = target - self.yaw
             toward = self.gz * math.copysign(1.0, err)
-            if abs(err) <= max(toward, 0.0) * self.lead:
+            # stopped for either reason, how far it then slides is learned (slowed down near the target, it is
+            # mostly within TOL_DEG before the predicted slide says stop)
+            if abs(err) <= TOL_DEG or abs(err) <= max(toward, 0.0) * self.lead:
                 err_at_stop, rate_at_stop = err, toward
                 break
             rate = top if abs(err) > SLOW_DEG else MIN_DPS + (top - MIN_DPS) * abs(err) / SLOW_DEG
@@ -275,7 +279,8 @@ class MotionNode(Node):
             self.pan_pub.publish(Float64(data=pan))
             settle = SONIC_PAN_S
             time.sleep(SONIC_PAN_S)                     # the ultrasonic must face the way before the car goes
-        heading, dist0 = self.yaw, self.dist
+        start_yaw, dist0 = self.yaw, self.dist
+        heading = start_yaw + g.aim_deg
         up0 = -self.pitch                               # ramp_track's pitch: + = nose up
         roll0 = self.roll
         from_floor = abs(up0) <= ramp.LEVEL_DEG
@@ -315,7 +320,8 @@ class MotionNode(Node):
                     why = f"roll {self.roll - roll0:+.1f} deg off the start's (a wheel over an edge?)"
                     break
                 level_since = (level_since or t) if abs(up) < ramp.LEVEL_DEG else None
-                if g.until_level and level_since is not None and t - level_since >= ramp.LEVEL_S:
+                if g.until_level and (track.over if from_floor else
+                                      level_since is not None and t - level_since >= ramp.LEVEL_S):
                     break
             if g.onto_slope and g.rise_by_m > 0.0 and done >= g.rise_by_m and risen < 3:
                 why = f"the nose did not rise within {g.rise_by_m * 100:.0f} cm"
@@ -324,9 +330,10 @@ class MotionNode(Node):
                 rng, began = self.sonic
                 if began > stamp0 + settle and math.isfinite(rng):
                     gap = rng - self.face[g.way]
-                    if gap < (g.distance_m - done) + g.sonic_gap_m:
-                        why = (f"ultrasonic: something {gap * 100:.0f} cm from the body, the move had "
-                               f"{(g.distance_m - done) * 100:.0f} cm left")
+                    left = 0.0 if g.until_level else g.distance_m - done
+                    if gap < left + g.sonic_gap_m:
+                        why = (f"ultrasonic: something {gap * 100:.0f} cm from the body"
+                               + ("" if g.until_level else f", the move had {left * 100:.0f} cm left"))
                         break
             self.send(vx=ux * speed, vy=uy * speed, wz_dps=self.keep(heading))
             fb.moved_m, fb.pitch_deg, fb.phase = done, up, track.phase
@@ -335,7 +342,7 @@ class MotionNode(Node):
         self.stop()
         time.sleep(0.2)
         result.moved_m = min(self.dist - dist0, g.distance_m) if not why else self.dist - dist0
-        result.turned_deg, result.why = self.yaw - heading, why
+        result.turned_deg, result.why = self.yaw - start_yaw, why
         result.phase, result.went_up, result.went_down = track.phase, track.went_up, track.went_down
         ups = [smp[3] for smp in track.samples]
         slope = (f"pitch {min(ups):+.1f} .. {max(ups):+.1f} deg, phase {track.phase}" if ups else "no IMU samples")
@@ -348,7 +355,7 @@ class MotionNode(Node):
 def main() -> None:
     rclpy.init()
     node = MotionNode()
-    executor = MultiThreadedExecutor(num_threads=4)
+    executor = MultiThreadedExecutor(num_threads=2)   # one for the move under way, one for the sensors and the action requests (4 took a third of a core standing, 12/14)
     executor.add_node(node)
     try:
         executor.spin()
