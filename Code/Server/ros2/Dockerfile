@@ -42,6 +42,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends ros-jazzy-rqt-t
 RUN apt-get update && apt-get install -y --no-install-recommends ros-jazzy-navigation2 ros-jazzy-nav2-bringup \
     && rm -rf /var/lib/apt/lists/*
 
+# LSLIDAR's own ROS 2 driver (ws/src/lslidar_ros2, github Lslidar/Lslidar_ROS2_driver branch LS-S1_V1.0, V5.2.0)
+# needs PCL, libpcap and yaml-cpp, added later: its own layer (117 packages, ~830 MB).
+RUN apt-get update && apt-get install -y --no-install-recommends ros-jazzy-pcl-conversions libpcl-dev libpcap-dev \
+        libyaml-cpp-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# laser_filters: the lidar's echoes off the car's own body are cut out of /scan (LaserScanBoxFilter on base_link).
+RUN apt-get update && apt-get install -y --no-install-recommends ros-jazzy-laser-filters \
+    && rm -rf /var/lib/apt/lists/*
+
 # The car's own code (Code/Server) is mounted at /car by run.sh; the nodes import it from there.
 ENV CAR_SERVER_DIR=/car \
     PYTHONDONTWRITEBYTECODE=1 \

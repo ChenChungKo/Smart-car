@@ -21,6 +21,17 @@ Visualization Manager:
         Durability Policy: Transient Local
       Alpha: 0.7
       Color Scheme: map
+    - Class: rviz_default_plugins/LaserScan
+      Name: Lidar scan
+      Enabled: true
+      Topic:
+        Value: /scan
+        Reliability Policy: Best Effort
+      Style: Points
+      Size (Pixels): 3
+      Color Transformer: FlatColor
+      Color: 255; 40; 40
+      Decay Time: 0
     - Class: rviz_default_plugins/MarkerArray
       Name: Arena
       Enabled: true

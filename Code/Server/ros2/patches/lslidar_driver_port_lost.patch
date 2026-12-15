@@ -1,0 +1,58 @@
+diff --git a/lslidar_driver/src/lsiosr.cpp b/lslidar_driver/src/lsiosr.cpp
+index 0f5ae31..8f97910 100644
+--- a/lslidar_driver/src/lsiosr.cpp
++++ b/lslidar_driver/src/lsiosr.cpp
+@@ -150,6 +150,12 @@ namespace lslidar_driver {
+         int retval = poll(fds, 1, timeout_ms);
+ 
+         if (retval > 0) {
++            // car_bringup patch: a USB serial port that is unplugged reports POLLHUP/POLLERR at once and never data;
++            // without this the read loops in getSerialData spin at 100 % CPU forever. Throw: the node exits and the
++            // launch restarts it (respawn), which reopens the port.
++            if (fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
++                throw std::runtime_error("serial port " + port_ + " lost (unplugged?)");
++            }
+             return (fds[0].revents & events) != 0;
+         } else if (retval == 0) {
+             time_t curTime = time(NULL);
+diff --git a/lslidar_driver/src/lslidar_driver_node.cpp b/lslidar_driver/src/lslidar_driver_node.cpp
+index 0e53da6..a0ec873 100644
+--- a/lslidar_driver/src/lslidar_driver_node.cpp
++++ b/lslidar_driver/src/lslidar_driver_node.cpp
+@@ -17,7 +17,8 @@
+  *****************************************************************************/
+ 
+ #include <rclcpp/rclcpp.hpp>
+-#include <rclcpp/executors/multi_threaded_executor.hpp> 
++#include <rclcpp/executors/multi_threaded_executor.hpp>
++#include <atomic> 
+ #include "lslidar_driver/lslidar_driver.hpp"
+ #include "lslidar_driver/lslidar_cx_driver.hpp"
+ #include "lslidar_driver/lslidar_ch_driver.hpp"
+@@ -70,10 +71,17 @@ int main(int argc, char** argv) {
+         return -1;
+     }
+ 
++    std::atomic<bool> lost{false};
+     std::unique_ptr<ThreadPool> threadPool = std::make_unique<ThreadPool>(1);
+     threadPool->enqueue([&]() {
+-        while (rclcpp::ok()) {
+-            driver->poll();
++        try {
++            while (rclcpp::ok()) {
++                driver->poll();
++            }
++        } catch (const std::exception& e) {   // car_bringup patch: the port is gone; exit so the launch restarts us
++            LS_ERROR << "Error: " << e.what() << " - exiting" << LS_END;
++            lost = true;
++            rclcpp::shutdown();
+         }
+     });
+ 
+@@ -82,5 +90,5 @@ int main(int argc, char** argv) {
+     executor.spin();
+ 
+     rclcpp::shutdown();
+-    return 0;
++    return lost ? 1 : 0;
+ }

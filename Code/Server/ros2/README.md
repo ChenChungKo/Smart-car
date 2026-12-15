@@ -40,6 +40,37 @@ cd ~/Freenove_4WD_Smart_Car_Kit_for_Raspberry_Pi/Code/Server/ros2
 ./run.sh ros2 topic pub --once /gimbal/pan_deg std_msgs/msg/Float64 "{data: 30.0}"   # 雲台左轉 30 度（armed）
 ```
 
+### 光達（LSLIDAR N10，原廠確認；用附的 USB 轉接板）
+```bash
+./run.sh ros2 launch car_bringup lidar.launch.py               # 只看掃描（rviz 固定座標 laser，格子 10 cm）
+./run.sh ros2 launch car_bringup lidar.launch.py slam:=true    # slam_toolbox 建圖，沒有里程計：拿著慢慢移動
+```
+- 驅動：預設用**鐳神官方的 ROS 2 驅動**（`driver:=official`；car.launch 是 `lidar_driver:=official`），`own` 是我們自己的
+  car_bringup/lidar_node（備用）。共用的部分在 car_bringup/lidar_launch.py。
+- 官方驅動不在 git 裡（ws/src/lslidar_ros2 被 .gitignore），新的機器要自己抓、套用我們的修正、再編譯：
+  ```bash
+  cd ws/src && git clone -b LS-S1_V1.0 https://github.com/Lslidar/Lslidar_ROS2_driver.git lslidar_ros2
+  cd lslidar_ros2 && git checkout e23139673c34c51d07053837910020aaa81736fa && git apply ../../../patches/lslidar_driver_port_lost.patch
+  cd ../../.. && ./run.sh 'cd /ws && colcon build --symlink-install --packages-select lslidar_msgs lslidar_driver'
+  ```
+  修正（patches/lslidar_driver_port_lost.patch）：原版拔掉 USB 後不報錯、吃滿一顆 CPU（100%）、永遠不會恢復；修正後會印
+  「serial port ... lost (unplugged?) - exiting」並結束，launch 的 respawn 每 2 秒重開一次，插回去約 3 秒後 /scan 恢復（實測）。
+- port 用 `/dev/serial/by-id/usb-1a86_USB_Single_Serial_5CF0021745-if00`（預設）：拔插後轉接板可能變成 ttyACM1，by-id 的名字不會變。
+- 車身過濾：laser_filters 的 LaserScanBoxFilter（box 在 base_link 上＝car_nav.json 的車身＋1.5 cm），驅動出 /lidar/scan_raw，
+  過濾後是 /scan。lidar.launch（光達不在車上）沒有過濾，驅動直接出 /scan。
+- 馬達：光達通電就轉；停轉是 `./run.sh ros2 topic pub --once /lidar/motor_control std_msgs/msg/Int8 "{data: 0}"`（1＝轉）。
+  launch 開始 2 秒後會送一次 1，以防光達之前被停掉。剛啟動的前幾圈是錯的（光達先送約 0.12 s 假資料、轉速約 1.5 s 才穩），
+  所以 slam_toolbox 晚 4 秒才開（lidar_launch.py 的 SLAM_DELAY）。
+- 通訊：230400 bps、58 bytes 一包（N10 通訊協定 V1.1.1）；官方資料在專案最上層的「镭神智能_N10_串口版_V1.0_客户服务资料包」。
+  說明書寫的停轉指令 01 00 沒用，要用 03 00（官方驅動和 lidar_node 都是 03 00）。
+- 光達的角度從上往下看是順時針、0 度在頂上的三角形；/scan 已轉成 ROS 的逆時針，laser 座標的 x 就是三角形方向。
+- IMU 是 /dev/ttyUSB0，port 不要填它。
+- 裝在車上：`car.launch.py lidar:=scan`（只出 /scan）或 `lidar:=slam`（slam_toolbox 用光達＋車子的里程計建圖；這時標籤定位和
+  arena_map 不開，map 座標的原點是車子起步的位置）。`lidar_pose:="x,y,z,yaw_deg"`：光達中心在 base_link 上的位置（公尺；x 向前、
+  y 向左、z 是掃描面離地高度＝光達底座高度＋0.028；yaw 0＝三角形朝車頭），`lidar_range_min`：車身被掃到時調大。
+- slam_toolbox 在 Jazzy 是 lifecycle 節點，要 configure＋activate 才會收掃描（car_bringup/slam_params.py 的 slam_nodes 會做）。
+- 存地圖：`./run.sh ros2 service call /slam_toolbox/save_map slam_toolbox/srv/SaveMap "{name: {data: /ws/log/lidar_map1}}"`
+
 ## 節點與 topic
 | 節點 | 硬體 / 沿用的程式 | 發布 | 訂閱 |
 |---|---|---|---|

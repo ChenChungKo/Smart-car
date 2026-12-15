@@ -36,6 +36,7 @@ setup(
             "motion_node = car_bringup.motion_node:main",
             "lap_node = car_bringup.lap_node:main",
             "motion_check = car_bringup.motion_check:main",
+            "lidar_node = car_bringup.lidar_node:main",
         ],
     },
 )
