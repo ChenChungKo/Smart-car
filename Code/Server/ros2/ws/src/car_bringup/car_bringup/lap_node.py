@@ -52,6 +52,7 @@ from car_bringup.car_server import CAR_DIR, car_nav, tool
 
 rl = tool("ramp_lap")                # puts Code/Server/tools on sys.path itself (this node's own process)
 import explore_map as em             # noqa: E402
+from body_plan import legs_text      # noqa: E402
 import ramp_test as rt               # noqa: E402
 import stop_map as sm                # noqa: E402
 from ramp_track import AXLE_M        # noqa: E402
@@ -392,11 +393,53 @@ class RosLap(rl.Lap):
         self.say(f"  not on the line after {ALIGN_STRAFES} strafes")
         return None
 
+    def round_goal(self):
+        return (self.ramp["line"] - rl.ENTRY_SHORT_M, self.entry_y(), UP)
+
+    def plan_ahead(self):
+        """With no way round kept from before (an earlier lap or a dry run): the way round searched on a thread from
+        where the drive over the ramp should end (the last lap's landing, else the ramp's far foot), while it aligns
+        and drives over. (thread, box) or None. 12/14: searched after the drive, 10-13 s standing behind the ramp."""
+        old = self.node.ahead
+        if old is not None and old[0].is_alive():
+            old[0].join()                            # one search on the planner at a time
+        if self.node.way_round is not None:
+            return None
+        land = self.node.landing or (self.ramp["line"], self.ramp["feet"][1] + AXLE_M, UP)
+        goal, box = self.round_goal(), {}
+
+        def work() -> None:
+            t0 = time.monotonic()
+            box["p"], box["s"] = self.body.plan(land, goal), time.monotonic() - t0
+
+        th = threading.Thread(target=work, daemon=True, name="plan_ahead")
+        self.node.ahead = (th, box)
+        th.start()
+        self.say(f"  meanwhile the way round is planned from where it should land: ({land[0] * 100:.0f},{land[1] * 100:.0f})")
+        return th, box
+
+    def way_ahead(self, ahead):
+        """The way round to try first after the drive over: kept from before, or the one planned ahead (waited for)."""
+        if self.node.way_round is not None:
+            self.say(f"  the way round from before: {len(self.node.way_round)} legs")
+            return self.node.way_round
+        if ahead is None:
+            return None
+        th, box = ahead
+        t0 = time.monotonic()
+        th.join()
+        p = box.get("p")
+        self.say(f"  the way round planned ahead: {legs_text(p) if p else 'none'} [{box.get('s', 0.0):.1f} s, "
+                 f"waited {time.monotonic() - t0:.1f} s for it]")
+        return [(k, q) for (k, _a), q in zip(p["legs"], p["poses"])] if p and p["legs"] else None
+
     def run(self) -> None:
-        """One lap: aligned in front of the ramp, over it, the way round back to its front (the tool's Lap.run)."""
+        """One lap: aligned in front of the ramp, over it, the way round back to its front (the tool's Lap.run). The way
+        round is planned ahead while it aligns and drives over (plan_ahead), or kept from the lap before."""
         self.doing("找出自己的位置，對準坡道中心線")
         self.show(goal=None, path=[])
         self.moves.clear()
+        ahead = self.plan_ahead()
         rest = self.align()
         if rest is None:
             raise rl.Trouble("not aligned")
@@ -411,8 +454,12 @@ class RosLap(rl.Lap):
             raise rl.Trouble("it is not over the ramp" + (f" ({r.why})" if r.why else ""))
         self.pose = (self.ramp["line"], self.exit_y(), UP + rest + math.radians(r.turned_deg))
         self.unsure = self.stops = 0
+        way = self.way_ahead(ahead)                  # before where(): the planner is not used by two at once
         self.where("over the ramp")
-        self.go_to((self.ramp["line"] - rl.ENTRY_SHORT_M, self.entry_y(), UP))
+        self.node.landing = self.pose
+        self.go_to(self.round_goal(), way=way)
+        if self.first_way:
+            self.node.way_round = self.first_way     # next lap: tried first (follow / rejoin), searched only if neither holds
         self.rig.point(0.0)
         self.before_foot()
 
@@ -445,6 +492,9 @@ class LapNode(Node):
         arena_json = json.loads((CAR_DIR / "arena_map.json").read_text(encoding="utf-8"))
         self.arena = tuple(float(v) for v in arena_json["arena_size_m"])
         self.tags = arena_json["tags"]
+        self.way_round = None        # the way round from behind the ramp ([(kind, pose after it)]): a dry run's or a lap's
+        self.landing = None          # where the last drive over the ramp ended
+        self.ahead = None            # (thread, box) of the way round being planned ahead
         self.gimbal_fwd = float(car_nav().get("gimbal_tags", {}).get("pivot_x_m", 0.09))   # the pan axis ahead of the centre
         sm.init()
         self.mapper = rl.load_map(self.map_dir, self.arena)
@@ -718,6 +768,7 @@ class LapNode(Node):
             + ", ".join(f"{q * 100:.1f}" for q in p["rooms"]) + f" cm; {p['nodes']} nodes, {time.monotonic() - t0:.1f} s")
         say(f"the ramp as given by hand (not seen): line x {r['line'] * 100:.1f} cm, feet y {r['feet'][0] * 100:.1f} .. "
             f"{r['feet'][1] * 100:.1f} cm, {r['width'] * 100:.0f} cm wide; over it: straight up, to the level again")
+        self.way_round = [(k, q) for (k, _a), q in zip(p["legs"], p["poses"])] if p["legs"] else None   # the laps' first try
         self.ramp_pub.publish(self.ramp_markers(over=True))
         self.plan_pub.publish(self.path_msg([a, *p["poses"]]))
         self.goal_pub.publish(self.pose_msg(p["poses"][-1] if p["poses"] else a))

@@ -50,6 +50,10 @@ ECHO_MAX_M = 0.60        # walls farther than this are not measured by their ech
 PAN_OVER_DEG = 10.0      # the gimbal reaches 90 deg: a wall this much past it is still met squarely enough
 THERE_M, THERE_DEG = 0.035, 6.0      # at the goal: align takes it from there
 KEEP_M = THERE_M          # a kept way still holds while each slide ends this near its leg's end (else: planned again)
+REJOIN_M = 0.30          # off a kept way: a short search back onto one of its leg ends this near (else planned anew)
+REJOIN_STEP_M = 0.10     # ... its slides' points this far apart (and their ends)
+REJOIN_ENDS = 3          # ... trying at most this many of them, the farthest along first
+REJOIN_NODES = 20000     # ... each search at most this many nodes (the whole way round takes ~190000, 10-13 s)
 LONG_CLEAR_M = 0.015     # ... and were the drive to run long, the body still this far from everything
 MAX_LEGS = 25
 MAX_UNSURE = 3           # moves with one axis dead reckoned (short ones, beside a wall) before the gimbal's tags are asked
@@ -409,12 +413,15 @@ class Lap:
             self.slide("forward" if d > 0 else "back", abs(d))
         raise Trouble("in front of the ramp: not brought to its foot")
 
-    def go_to(self, goal, there_m: float = THERE_M, there_deg: float = THERE_DEG) -> None:
+    def go_to(self, goal, there_m: float = THERE_M, there_deg: float = THERE_DEG, way=None) -> None:
         """The way from where it is, its first leg driven, where it is now, the way again (body_plan.py). Where the car
         ended near enough the way (KEEP_M) and nothing stopped it, the rest of that way is kept (BodyPlanner.follow:
-        each leg again from where it really stands, checked on the map) instead of searching anew."""
+        each leg again from where it really stands, checked on the map) instead of searching anew; off it, a short
+        search back onto it (rejoin) before that. way: a way found before ([(kind, pose after it)], as kept), tried
+        first. self.first_way: the first way it went by (to be given again next time)."""
         looked = False
-        kept = None                                      # (the way's legs as [(kind, pose after it)], planner, stops then)
+        kept = (way, self.body, self.stops) if way else None   # (the way's legs as [(kind, pose after it)], planner, stops then)
+        self.first_way = None
         for _ in range(MAX_LEGS):
             if math.hypot(goal[0] - self.pose[0], goal[1] - self.pose[1]) <= there_m and abs(math.degrees(wrap(goal[2] - self.pose[2]))) <= there_deg:
                 return
@@ -427,7 +434,9 @@ class Lap:
                 if p is not None:
                     self.say(f"  the rest of the plan: {legs_text(p)} [{time.monotonic() - t0:.1f} s]")
                 else:
-                    self.say("  off the plan here: planned again")
+                    p = self.rejoin(kept[0], t0)
+                    if p is None:
+                        self.say("  off the plan here: planned again")
             kept = None
             if p is None:
                 p, swept = self.find_way(goal, t0, looked)
@@ -437,6 +446,8 @@ class Lap:
                 if not p["legs"]:
                     return
             kept = (p.get("kept") or [(k, q) for (k, _a), q in zip(p["legs"], p["poses"])], self.body, self.stops)
+            if self.first_way is None:
+                self.first_way = list(kept[0])
             self.show(path=[list(q) for q in p["poses"]])
             kind, amount = p["legs"][0]
             if kind.startswith("turn"):
@@ -466,6 +477,47 @@ class Lap:
                 if text:
                     self.say("  " + text)
         raise Trouble(f"not there after {MAX_LEGS} legs")
+
+    def rejoin(self, kept: list, t0: float) -> dict | None:
+        """Off a kept way (a slide ended beside its leg, a turn left it off): a short search (REJOIN_NODES) from where it
+        stands to a point of the way within REJOIN_M (on its slides, every REJOIN_STEP_M and their ends, heading as the
+        slide; the farthest along first, REJOIN_ENDS of them), and the rest of the way from there (follow). As plan()
+        gives a way, with "kept"; None if none holds. 12/14: off the way behind the ramp, the whole way round was
+        searched again, 11-16 s each time."""
+        points = []                                      # (leg index, how far along it, pose)
+        for i, (kind, q) in enumerate(kept):
+            if kind.startswith("turn"):
+                continue
+            if i > 0:
+                a = kept[i - 1][1]
+            else:                                        # its start not kept: where the car stands, onto its line
+                w = q[2] + math.radians(WAY[kind])
+                along = (q[0] - self.pose[0]) * math.cos(w) + (q[1] - self.pose[1]) * math.sin(w)
+                a = (q[0] - along * math.cos(w), q[1] - along * math.sin(w), q[2]) if along > 0 else q
+            n = max(int(math.hypot(q[0] - a[0], q[1] - a[1]) / REJOIN_STEP_M), 0)
+            for j in range(1, n + 1):
+                f = j / n if j < n else 1.0
+                pt = (a[0] + f * (q[0] - a[0]), a[1] + f * (q[1] - a[1]), q[2])
+                if math.hypot(pt[0] - self.pose[0], pt[1] - self.pose[1]) <= REJOIN_M:
+                    points.append((i, f, pt))
+            if n == 0 and math.hypot(q[0] - self.pose[0], q[1] - self.pose[1]) <= REJOIN_M:
+                points.append((i, 1.0, q))
+        for i, f, q in sorted(points, key=lambda e: (e[0], e[1]), reverse=True)[:REJOIN_ENDS]:
+            p = self.body.plan(self.pose, q, REJOIN_NODES)
+            if p is None or not p["legs"]:
+                continue
+            rest = kept[i + 1:] if f >= 1.0 else kept[i:]     # part way along a slide: the rest of that slide too
+            more = self.body.follow(p["poses"][-1], rest, KEEP_M, NEAR_M, math.radians(HEADING_OK_DEG)) if rest else \
+                dict(legs=[], poses=[], rooms=[], seconds=0.0, kept=[])
+            if more is None:
+                continue
+            out = dict(legs=p["legs"] + more["legs"], poses=p["poses"] + more["poses"], rooms=p["rooms"] + more["rooms"],
+                       seconds=p["seconds"] + more["seconds"], nodes=p["nodes"],
+                       kept=[(k, pq) for (k, _a), pq in zip(p["legs"], p["poses"])] + more["kept"])
+            self.say(f"  back onto the plan, its leg {i + 1} of {len(kept)} ({f * 100:.0f}% along): {legs_text(out)} "
+                     f"[{time.monotonic() - t0:.1f} s, {p['nodes']} nodes]")
+            return out
+        return None
 
     def find_way(self, goal, t0: float, looked: bool) -> tuple[dict | None, bool]:
         """(the way searched from where it stands (body_plan.py), did it look round). No way where it first backed out or

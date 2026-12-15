@@ -113,15 +113,15 @@ class BodyPlanner:
         i, j = (int(round(v)) for v in ((x + sm.MARGIN) / sm.CELL - 0.5, (y + sm.MARGIN) / sm.CELL - 0.5))
         return float(to[j, i]) if 0 <= j < to.shape[0] and 0 <= i < to.shape[1] else math.inf
 
-    def plan(self, start, goal) -> dict | None:
+    def plan(self, start, goal, max_nodes: int = MAX_NODES) -> dict | None:
         """The way found; where the search runs out of nodes, again more greedily."""
         for greed in (GREED, 2 * GREED):
-            p, full = self.search(start, goal, greed)
+            p, full = self.search(start, goal, greed, max_nodes)
             if p is not None or not full:
                 return p
         return None
 
-    def search(self, start, goal, greed: float) -> tuple[dict | None, bool]:
+    def search(self, start, goal, greed: float, max_nodes: int = MAX_NODES) -> tuple[dict | None, bool]:
         """(the way or None, did it run out of nodes). The way: dict(legs [(kind, amount m or rad)], poses after each leg, rooms
         the least per leg (m), seconds, nodes)."""
         self.allow_here(start)
@@ -140,7 +140,7 @@ class BodyPlanner:
         nodes = [(first, "", -1, 0.0)]                       # pose, kind of the move that led there, parent, seconds
         best = {key(*first, ""): 0.0}
         heap = [(0.0, 0)]
-        while heap and len(nodes) < MAX_NODES:
+        while heap and len(nodes) < max_nodes:
             _f, n = heapq.heappop(heap)
             (x, y, yaw), kind, _p, c = nodes[n]
             if c > best.get(key(x, y, yaw, kind), math.inf) + 1e-9:
@@ -169,7 +169,7 @@ class BodyPlanner:
                     left = self._left(to, nx, ny)
                     if left < math.inf:
                         heapq.heappush(heap, (cc + greed * S_PER_M["forward"] * left, len(nodes) - 1))
-        return None, len(nodes) >= MAX_NODES
+        return None, len(nodes) >= max_nodes
 
     def follow(self, start, kept, off_m: float, done_m: float, done_rad: float) -> dict | None:
         """The rest of a way found earlier, from where the car really stands: as plan() gives it (and "kept": the earlier
