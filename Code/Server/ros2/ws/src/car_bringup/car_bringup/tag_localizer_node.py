@@ -120,6 +120,14 @@ class TagLocalizer(Node):
         # The IMU's tilt is already in the camera's TF (imu_node tilt_tf: base_footprint -> base_link, the start's level
         # taken off), so the fit's tilt is kept near none beyond it.
         self.fit_tilt = bool(self.declare_parameter("fit_tilt", True).value)
+        # Standing still, a camera sees the same tags again and again: their poses share one error (12/14: three
+        # CSI poses 1 sigma 6 cm each, 4-8 cm off the same way, left the filter at 1.9 cm sure of a start 5 cm off).
+        # So within `repeat_window_s` of the first, while neither the car nor the gimbal moves and the tags are the
+        # same, the k-th pose of a camera counts as k(k-1) times less sure: all of them together are worth at most
+        # two; a new window brings a fresh one, so standing long the filter is still kept.
+        self.repeat_window = float(self.declare_parameter("repeat_window_s", 5.0).value)
+        self.moved_at = -1e9            # s (ROS time) the car last moved, from /odom's velocity
+        self.repeat: dict = {}          # camera -> (first picture time s, tag ids, k)
         self.last_done: dict[str, float] = {}
         self.map_T_odom = None           # 3x3, planar
         self.pending = None              # (picture time, map_T_base 3x3) waiting for odom at that time
@@ -134,6 +142,7 @@ class TagLocalizer(Node):
             self.create_subscription(Odometry, "odometry/filtered", self._on_filtered, 5)
         self.create_subscription(JointState, "joint_states", self._on_joints, 10)
         self.create_subscription(Imu, "imu/data", self._on_imu, 20)
+        self.create_subscription(Odometry, "odom", self._on_odom, 10)
         images = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE) if self.reliable else qos_profile_sensor_data
         for role in self.roles:
             self.create_subscription(Image, f"camera/{role}/image_raw", lambda m, r=role: self._on_image(r, m), images)
@@ -153,6 +162,23 @@ class TagLocalizer(Node):
 
     def _on_imu(self, m: Imu) -> None:
         self.gz = m.angular_velocity.z
+
+    def _on_odom(self, m: Odometry) -> None:
+        v = m.twist.twist
+        if abs(v.linear.x) > 1e-3 or abs(v.linear.y) > 1e-3 or abs(v.angular.z) > 0.01:
+            self.moved_at = Time.from_msg(m.header.stamp).nanoseconds * 1e-9
+
+    def _repeats(self, role: str, ts: float, tags: frozenset) -> int:
+        """How many poses (this one included) `role` has given of the same view: the car and the gimbal not moved,
+        the same tags, within repeat_window_s of the first."""
+        first = self.repeat.get(role)
+        if (first is not None and first[1] == tags and ts - first[0] < self.repeat_window and self.moved_at < first[0]
+                and (role != "gimbal" or self.joint_moved < first[0])):
+            k = first[2] + 1
+            self.repeat[role] = (first[0], tags, k)
+            return k
+        self.repeat[role] = (ts, tags, 1)
+        return 1
 
     def _on_image(self, role: str, msg: Image) -> None:
         self.got[role] = self.got.get(role, 0) + 1
@@ -189,6 +215,8 @@ class TagLocalizer(Node):
             sxy, syaw = tag_sigmas(len({f.tag_id for f in joint.fixes}), nearest)
         blur = 1.0 + math.degrees(abs(self.gz)) / 10.0
         sxy, syaw = sxy * blur, syaw * blur
+        k = self._repeats(role, ts, frozenset(f.tag_id for f in joint.fixes))
+        alike = math.sqrt(k * (k - 1)) if k > 1 else 1.0      # the filter's sigma for it; sxy / syaw stay for the checks
 
         out = PoseWithCovarianceStamped()
         out.header.stamp, out.header.frame_id = msg.header.stamp, self.map_frame
@@ -196,9 +224,9 @@ class TagLocalizer(Node):
         p.position.x, p.position.y = joint.x, joint.y
         p.orientation.z, p.orientation.w = math.sin(joint.yaw / 2), math.cos(joint.yaw / 2)
         cov = [0.0] * 36
-        cov[0] = cov[7] = sxy * sxy
+        cov[0] = cov[7] = (sxy * alike) ** 2
         # z, roll, pitch are not measured: 0, as 2D localisers do (amcl_pose); a huge value fills rviz2 with its ellipsoid
-        cov[35] = syaw * syaw
+        cov[35] = (syaw * alike) ** 2
         out.pose.covariance = cov
         self.pub.publish(out)
         self.pub_cam[role].publish(out)
