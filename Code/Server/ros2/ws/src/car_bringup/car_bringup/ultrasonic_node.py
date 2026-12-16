@@ -1,0 +1,90 @@
+"""The ultrasonic sensor (trigger GPIO 27, echo GPIO 22) -> /ultrasonic (sensor_msgs/Range), 10 times a second.
+
+Read with ultrasonic.py (gpiozero, median of the last `queue_len` echoes; 3 is fresh ~0.2 s after the gimbal turns,
+as tools/gimbal_survey.py uses it). The sensor sits on the gimbal, so its frame (sonic_link) turns with the pan.
+Out of range -> +inf (REP 117).
+
+gpiozero's distance waits until it has echoes; with the car board unpowered (S1 off, or a bench supply straight into
+the Pi) none ever come and it waits for good. So the reading runs on its own thread, and only fresh readings are
+published; while there are none the node says so once.
+"""
+from __future__ import annotations
+
+import math
+import threading
+import time
+
+import rclpy
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from sensor_msgs.msg import Range
+
+import car_bringup.car_server  # noqa: F401  (puts Code/Server on the path)
+
+STALE_S = 0.5
+
+
+class UltrasonicNode(Node):
+    def __init__(self) -> None:
+        super().__init__("ultrasonic_node")
+        from ultrasonic import Ultrasonic          # Code/Server/ultrasonic.py
+        self.max_range = float(self.declare_parameter("max_range", 3.0).value)
+        queue = int(self.declare_parameter("queue_len", 3).value)
+        self.frame = self.declare_parameter("frame_id", "sonic_link").value
+        self.sonic = Ultrasonic(max_distance=self.max_range, queue_len=queue)
+        self.reading = (None, 0.0)                 # (cm, time.monotonic())
+        self.started = time.monotonic()
+        self.silent_said = False
+        self.halt = threading.Event()
+        threading.Thread(target=self._read_loop, daemon=True, name="sonic").start()
+        self.pub = self.create_publisher(Range, "ultrasonic", 10)
+        self.create_timer(0.1, self._tick)
+
+    def _read_loop(self) -> None:
+        while not self.halt.is_set():
+            cm = self.sonic.get_distance()         # blocks while there are no echoes
+            self.reading = (cm, time.monotonic())
+            self.halt.wait(0.05)
+
+    def _tick(self) -> None:
+        cm, t = self.reading
+        if time.monotonic() - t > STALE_S:
+            if not self.silent_said and time.monotonic() - self.started > 3.0:
+                self.get_logger().warn("no echoes: is the car board powered (battery in, S1 on)?")
+                self.silent_said = True
+            return
+        if self.silent_said:
+            self.get_logger().info("echoes again")
+            self.silent_said = False
+        msg = Range()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = self.frame
+        msg.radiation_type = Range.ULTRASOUND
+        msg.field_of_view = math.radians(15.0)
+        msg.min_range, msg.max_range = 0.02, self.max_range
+        msg.range = math.inf if cm is None or cm / 100.0 >= self.max_range - 1e-3 else cm / 100.0
+        self.pub.publish(msg)
+
+    def destroy_node(self) -> bool:
+        self.halt.set()
+        try:
+            self.sonic.close()
+        except Exception:  # noqa: BLE001
+            pass
+        return super().destroy_node()
+
+
+def main() -> None:
+    rclpy.init()
+    node = UltrasonicNode()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()

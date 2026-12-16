@@ -1,0 +1,252 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+  - Class: rviz_common/Views
+    Name: Views
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid
+      Enabled: true
+      Cell Size: 0.1
+      Plane Cell Count: 30
+      Color: 160; 160; 164
+      Reference Frame: <Fixed Frame>
+    - Class: rviz_default_plugins/Map
+      Name: Map
+      Enabled: true
+      Topic:
+        Value: /map
+        Durability Policy: Transient Local
+      Alpha: 0.7
+      Color Scheme: map
+    - Class: rviz_default_plugins/LaserScan
+      Name: Lidar scan
+      Enabled: true
+      Topic:
+        Value: /scan
+        Reliability Policy: Best Effort
+      Style: Points
+      Size (Pixels): 3
+      Color Transformer: FlatColor
+      Color: 255; 40; 40
+      Decay Time: 0
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Arena
+      Enabled: true
+      Topic:
+        Value: /arena_markers
+        Durability Policy: Transient Local
+    - Class: rviz_default_plugins/PoseWithCovariance
+      Name: Tag pose
+      Enabled: false
+      Topic:
+        Value: /tag_pose
+      Shape: Arrow
+      Color: 255; 40; 200
+      Shaft Length: 0.1
+      Shaft Radius: 0.006
+      Head Length: 0.03
+      Head Radius: 0.015
+      Covariance:
+        Value: true
+        Position:
+          Value: true
+        Orientation:
+          Value: false
+    - Class: rviz_default_plugins/RobotModel
+      Name: Car
+      Enabled: true
+      Description Source: Topic
+      Description Topic:
+        Value: /robot_description
+        Durability Policy: Transient Local
+      Alpha: 1
+    - Class: rviz_default_plugins/TF
+      Name: TF
+      Enabled: true
+      Show Names: false
+      Show Axes: true
+      Show Arrows: false
+      Marker Scale: 0.15
+      Frames:
+        All Enabled: false
+        map:
+          Value: false
+        odom:
+          Value: false
+        base_footprint:
+          Value: false
+        base_link:
+          Value: true
+        body:
+          Value: false
+        imu_link:
+          Value: false
+        wheel_lf:
+          Value: false
+        wheel_lr:
+          Value: false
+        wheel_rf:
+          Value: false
+        wheel_rr:
+          Value: false
+        front_camera_link:
+          Value: false
+        front_camera_optical:
+          Value: false
+        rear_camera_link:
+          Value: false
+        rear_camera_optical:
+          Value: false
+        left_camera_link:
+          Value: false
+        left_camera_optical:
+          Value: false
+        right_camera_link:
+          Value: false
+        right_camera_optical:
+          Value: false
+        gimbal_camera_link:
+          Value: false
+        gimbal_camera_optical:
+          Value: false
+        gimbal_pan_link:
+          Value: false
+        gimbal_tilt_link:
+          Value: false
+        sonic_pan_link:
+          Value: false
+        sonic_link:
+          Value: false
+    - Class: rviz_default_plugins/Odometry
+      Name: Odom
+      Enabled: false
+      Topic:
+        Value: /odom
+      Keep: 200
+      Position Tolerance: 0.01
+      Angle Tolerance: 0.05
+      Shape:
+        Value: Arrow
+        Shaft Length: 0.08
+        Shaft Radius: 0.004
+        Head Length: 0.02
+        Head Radius: 0.01
+        Color: 255; 170; 0
+      Covariance:
+        Value: false
+    - Class: rviz_default_plugins/Odometry
+      Name: Kalman filter
+      Enabled: true
+      Topic:
+        Value: /odometry/filtered
+      Keep: 1
+      Position Tolerance: 0.001
+      Angle Tolerance: 0.001
+      Shape:
+        Value: Arrow
+        Shaft Length: 0.08
+        Shaft Radius: 0.004
+        Head Length: 0.02
+        Head Radius: 0.01
+        Color: 0; 200; 255
+      Covariance:
+        Value: true
+        Position:
+          Value: true
+          Color: 0; 200; 255
+          Alpha: 0.3
+          Scale: 2
+        Orientation:
+          Value: false
+    - Class: rviz_default_plugins/Path
+      Name: Kalman track
+      Enabled: true
+      Topic:
+        Value: /track
+        Durability Policy: Transient Local
+      Line Style: Lines
+      Line Width: 0.01
+      Color: 0; 200; 255
+      Alpha: 1
+      Pose Style: None
+    - Class: rviz_default_plugins/Path
+      Name: Lap plan
+      Enabled: true
+      Topic:
+        Value: /lap/plan
+      Line Style: Lines
+      Line Width: 0.01
+      Color: 255; 0; 255
+      Alpha: 1
+      Pose Style: None
+    - Class: rviz_default_plugins/Path
+      Name: Lap trail
+      Enabled: true
+      Topic:
+        Value: /lap/trail
+      Line Style: Lines
+      Line Width: 0.01
+      Color: 255; 140; 0
+      Alpha: 1
+      Pose Style: None
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Lap ramp (given by hand)
+      Enabled: true
+      Topic:
+        Value: /lap/ramp
+        Durability Policy: Transient Local
+    - Class: rviz_imu_plugin/Imu
+      Name: IMU
+      Enabled: false
+      Topic:
+        Value: /imu/data
+      Box properties:
+        Enable box: true
+        x_scale: 0.06
+        y_scale: 0.04
+        z_scale: 0.01
+        Box color: 0; 200; 80
+        Box alpha: 0.6
+      Axes properties:
+        Enable axes: true
+        Axes scale: 0.15
+      Acceleration properties:
+        Enable acceleration: false
+    - Class: rviz_default_plugins/Range
+      Name: Ultrasonic
+      Enabled: true
+      Topic:
+        Value: /ultrasonic
+      Color: 0; 150; 255
+      Alpha: 0.4
+    - Class: rviz_default_plugins/Image
+      Name: Gimbal camera
+      Enabled: false
+      Topic:
+        Value: /camera/gimbal/image_raw
+  Global Options:
+    Fixed Frame: map
+    Background Color: 48; 48; 48
+    Frame Rate: 15
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Select
+    - Class: rviz_default_plugins/Measure
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Name: Current View
+      Distance: 2.4
+      Focal Point:
+        X: 0.7
+        Y: 0.7
+        Z: 0
+      Pitch: 0.9
+      Yaw: 4.4
+      Target Frame: map
+Window Geometry:
+  Width: 1200
+  Height: 800

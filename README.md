@@ -6,11 +6,26 @@
 - 整車功能測試、續航測試、硬體校正參數
 - 四相機幾何環景（IPM）拼接
 - **場地內 ArUco 牆上標籤定位**，以及依航點停看走的路線跟隨
+- **ROS 2 Jazzy 版本**（Docker）：感測器、卡爾曼濾波器定位、`/turn` `/drive` 動作、`/lap` 繞坡道、光達
 
 詳細操作筆記請看：
 
 ```text
 CAR_TESTING_GUIDE.md
+```
+
+## ROS 2
+
+車子的 ROS 2 版本在 [Code/Server/ros2](Code/Server/ros2/README.md)，說明包含：
+
+- **系統架構**：感知、規劃、控制三層，各層的節點；TF 座標樹；topic、action、service 一覽
+- **使用方法**：`run.sh`、`car.launch.py` 的參數、手動開車、`/turn` `/drive`、`/lap` 繞坡道、光達、看資料的工具
+- **安裝與編譯**、**還沒做 / 要注意**
+
+```bash
+cd Code/Server/ros2
+./run.sh ros2 launch car_bringup car.launch.py               # 只讀感測器，車子不會動
+./run.sh ros2 launch car_bringup car.launch.py armed:=true   # 可以開車
 ```
 
 ## 目前車體改裝摘要

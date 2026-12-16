@@ -1,0 +1,14 @@
+<!--
+  The car's NavigateToPose: the path again once a second, MPPI follows it. No recoveries (Nav2's default tree spins
+  and backs up when stuck: in a 1.4 m arena with blocks that is how it would hit something). It fails instead.
+-->
+<root BTCPP_format="4" main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <PipelineSequence name="NavigateWithReplanning">
+      <RateController hz="1.0">
+        <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+      </RateController>
+      <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="general_goal_checker"/>
+    </PipelineSequence>
+  </BehaviorTree>
+</root>
