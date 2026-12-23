@@ -166,6 +166,10 @@ class ArucoLocalizer:
         # Close tags bend under the fisheye; sample only the middle of each cell.
         params.perspectiveRemovePixelPerCell = 8
         params.perspectiveRemoveIgnoredMarginPerCell = 0.33
+        # One black-and-white picture (a threshold from the 13 px around) to look for squares in, not OpenCV's three (3, 13, 23):
+        # half the time, and as good. 2026-12-23, every stored stop, each camera against the others' pose: median 1.8 cm for the
+        # front and rear, 2.5 cm for the gimbal, as before; 2 % fewer tags in front and rear. The same while driving and turning (gimbal).
+        params.adaptiveThreshWinSizeMin = params.adaptiveThreshWinSizeMax = 13
         self.detector = cv2.aruco.ArucoDetector(dictionary, params)
         self.base_kd: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         self.rect_maps: dict = {}
