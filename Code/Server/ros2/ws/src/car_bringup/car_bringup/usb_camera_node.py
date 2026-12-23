@@ -106,7 +106,7 @@ class UsbCameraNode(Node):
             self.get_logger().info(f"{self.role} camera: {self.torn} torn frames dropped so far")
 
     def destroy_node(self) -> bool:
-        self.feed._stop.set()
+        self.feed.close()                          # waits for its thread: still reading at the end, it aborts the process
         return super().destroy_node()
 
 

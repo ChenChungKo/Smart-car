@@ -168,6 +168,8 @@ def usb_users(role: str) -> str:
     out = subprocess.run(["fuser", f"/dev/video{index}"], capture_output=True, text=True)
     names = []
     for pid in out.stdout.split():
+        if int(pid) == os.getpid():              # 自己剛關、還沒放開的那支
+            continue
         try:
             cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
         except OSError:
@@ -176,9 +178,20 @@ def usb_users(role: str) -> str:
     return "、".join(names)
 
 
+ROS = "ROS 2"
+# 這些 ROS 節點會用車上的硬體（IMU、馬達、雲台、超音波、相機）；只看資料的節點、rviz、單獨的光達不算
+ROS_HARDWARE_NODES = {b"imu_node", b"base_node", b"gimbal_node", b"ultrasonic_node", b"usb_camera_node", b"csi_camera_node"}
+
+
+def is_ros(args: list) -> bool:
+    """這個行程的命令列是不是車子的 ROS 節點，或正在啟動它們的 ros2 launch。節點在容器裡、用 root 跑，但主機看得到命令列。"""
+    return any(b"/car_bringup/" in a and a.rsplit(b"/", 1)[-1] in ROS_HARDWARE_NODES for a in args) or \
+        (b"launch" in args and any(a.endswith(b"car.launch.py") for a in args))
+
+
 def car_program() -> str:
-    """Code/Server 裡正在跑、可能要用相機的另一個 Python 程式（腳本名稱），沒有就是空字串。"""
-    me = os.getpid()
+    """Code/Server 裡正在跑、可能要用相機的另一個 Python 程式（腳本名稱），或 ROS；沒有就是空字串。"""
+    me, found = os.getpid(), ""
     for d in Path("/proc").iterdir():
         if not d.name.isdigit() or int(d.name) == me:
             continue
@@ -186,6 +199,8 @@ def car_program() -> str:
             args = (d / "cmdline").read_bytes().split(b"\0")
             if not args or b"python" not in Path(args[0].decode(errors="replace")).name.encode():
                 continue
+            if is_ros(args):
+                return ROS
             script = next((a.decode(errors="replace") for a in args[1:] if a.endswith(b".py")), "")
             if not script:
                 continue
@@ -194,8 +209,10 @@ def car_program() -> str:
         except (OSError, ValueError):
             continue
         if SERVER in path.parents and path.name not in NOT_CAR_PROGRAMS:
-            return path.name
-    return ""
+            if path.name == "csi_bridge.py":       # ros2/run.sh 替 ROS 開的
+                return ROS
+            found = path.name
+    return found
 
 
 class BevSnapshot:
@@ -306,6 +323,9 @@ class CameraPanel:
         self.feed = None
         self.role = ""
         self.opened_at = 0.0
+        self._want = 0               # 第幾次選擇：排好的開啟只有最後一次算數
+        self._pending = False        # 選好了，等著開
+        self._closed_at = 0.0
         self.note = ""
         self._img = None
         self._shown = 0.0
@@ -326,34 +346,41 @@ class CameraPanel:
             self.choice.set("")
             self._show_yielded()
             return
-        if role == self.role and self.feed is not None and role != "bev":   # 鳥瞰：再按一次 = 重拍
+        if role and role == self.role and (self._pending or (self.feed is not None and role != "bev")):   # 鳥瞰：再按一次 = 重拍
             return
         old, self.feed, self.role, self.note = self.feed, None, role, ""
+        self._want += 1
+        self._pending = False
         if old is not None:                      # 舊的相機在背景關掉，不卡住畫面
             threading.Thread(target=old.close, daemon=True).start()
+            self._closed_at = time.monotonic()
         self._img = None
         self.view.config(image="", text="相機關閉" if not role else "開啟中…")
         if not role:
             return
         if role == "bev":
-            delay = 0.8 if old is not None else 0.0      # 剛關的 CSI 要一點時間釋放
-            self.frame.after(int(delay * 1000), lambda: self._start(role, BevSnapshot))
+            self._start_after(0.8, role, BevSnapshot)    # 剛關的 CSI 要一點時間釋放
         elif role in ("front", "rear"):
             num = int(CAR["camera_mounts"][role]["camera_num"])
-            delay = 0.6 if old is not None else 0.0
-            self.frame.after(int(delay * 1000), lambda: self._start(role, lambda: CsiGrabber(role, num, 640, 480)))
+            self._start_after(0.6, role, lambda: CsiGrabber(role, num, 640, 480))
         else:
             users = usb_users(role)
             if users:
                 self.note = f"{NAMES[role]}相機被其他程式使用中（{users}），不搶用"
                 self.view.config(text=self.note, wraplength=self.w - 20)
                 return
-            delay = 0.3 if old is not None else 0.0
-            self.frame.after(int(delay * 1000), lambda: self._start(role, lambda: UsbFeed(role)))
+            self._start_after(0.3, role, lambda: UsbFeed(role))
 
-    def _start(self, role, make):
-        if self.role != role or self.program:
+    def _start_after(self, gap: float, role: str, make):
+        """開相機，離上一支關掉至少 gap 秒。"""
+        self._pending = True
+        delay = max(self._closed_at + gap - time.monotonic(), 0.0)
+        self.frame.after(int(delay * 1000), lambda want=self._want: self._start(want, make))
+
+    def _start(self, want: int, make):
+        if want != self._want or self.program:           # 又選了別的
             return
+        self._pending = False
         self.feed = make().start()
         self.opened_at = time.monotonic()
 

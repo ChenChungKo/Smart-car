@@ -93,10 +93,11 @@ class MapPanel:
 
     # ---- starting and stopping ----------------------------------------------------------------------
     def start(self, name):
-        from camera_panel import car_program
+        from camera_panel import ROS, car_program
         busy = car_program()
         if busy:
-            messagebox.showinfo("車子程式", f"{busy} 還在跑，請先按「停止」或等它結束。")
+            how = "請先在它的終端機按 Ctrl+C 結束（兩邊會同時控制馬達）" if busy == ROS else "請先按「停止」或等它結束"
+            messagebox.showinfo("車子程式", f"{busy} 還在跑，{how}。")
             return
         args, ask = PROGRAMS[name]
         if not messagebox.askokcancel(name, ask):

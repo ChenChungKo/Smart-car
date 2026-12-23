@@ -19,6 +19,9 @@ HOLD_MAX_DPS). It stops
 early, as explore_map's Car.slide does, when
   - the ultrasonic (turned the way the car goes: pan 0 / +90 / -90; not backing) has an echo nearer to the body than
     the way still to go + sonic_gap_m;
+  - it is asked to watch (sonic_gap_m >= 0) and /ultrasonic has been silent for SONIC_STALE_S (NO_SONIC): it does not
+    set off then either. In the laps recorded on 12/14 the longest silence was 0.70 s;
+  - /odom has been silent for ODOM_STALE_S: the distance is counted from it;
   - from the floor it tilts onto a slope (|pitch| past ramp_track.SLOPE_DEG for SLOPE_STOP_S), unless onto_slope;
   - onto_slope with rise_by_m: the nose has not risen RISE_DEG within rise_by_m;
   - its roll goes ROLL_STOP_DEG from the start's (a wheel over an edge);
@@ -67,6 +70,9 @@ LEAD_S = (0.06, 0.0, 0.4)
 HOLD_GAIN = 1.5                     # 1/s
 HOLD_MAX_DPS = 15.0
 IMU_STALE_S = 0.3
+ODOM_STALE_S = 1.0
+SONIC_STALE_S = 1.0
+NO_SONIC = "no ultrasonic"            # how the why of a drive stopped for a silent /ultrasonic begins (lap_node looks for it)
 # tools/explore_map.py and route_common.py (kept equal; their imports are too heavy here)
 SONIC_SETTLE_S = 0.25               # echoes begun this long after the move started (the gimbal faces the way by then)
 SONIC_PAN_S = 0.6                   # ... after the gimbal had to turn to face the way
@@ -110,6 +116,8 @@ class MotionNode(Node):
         self.dist = 0.0                     # m on the floor, summed from /odom's velocity
         self.odom_t = None
         self.sonic = None                   # (m, stamp s)
+        self.sonic_t = 0.0                  # time.monotonic() of the last /ultrasonic
+        self.odom_seen = 0.0                # ... of the last /odom
 
         sensors = MutuallyExclusiveCallbackGroup()
         self.create_subscription(Imu, "imu/data", self._on_imu, 50, callback_group=sensors)
@@ -170,6 +178,7 @@ class MotionNode(Node):
         if self.odom_t is not None and 0.0 < t - self.odom_t < 0.5:
             self.dist += math.hypot(m.twist.twist.linear.x, m.twist.twist.linear.y) * (t - self.odom_t)
         self.odom_t = t
+        self.odom_seen = time.monotonic()
 
     def _on_joints(self, m: JointState) -> None:
         for name, pos in zip(m.name, m.position):
@@ -178,6 +187,7 @@ class MotionNode(Node):
 
     def _on_sonic(self, m: Range) -> None:
         self.sonic = (m.range, m.header.stamp.sec + m.header.stamp.nanosec * 1e-9)
+        self.sonic_t = time.monotonic()
 
     # ---------------------------------------------------------------- actions
     def _accept(self, _goal) -> GoalResponse:
@@ -197,6 +207,8 @@ class MotionNode(Node):
         self.cmd.publish(t)
 
     def stop(self) -> None:
+        if not rclpy.ok():                  # Ctrl+C: nothing can be sent any more; base_node stops the wheels itself
+            return
         for _ in range(3):
             self.send()
 
@@ -302,6 +314,12 @@ class MotionNode(Node):
             if not self.imu_ok():
                 why = "the IMU is silent"
                 break
+            if time.monotonic() - self.odom_seen > ODOM_STALE_S:
+                why = "/odom is silent"
+                break
+            if watch and time.monotonic() - self.sonic_t > SONIC_STALE_S:
+                why = f"{NO_SONIC}: /ultrasonic silent for {SONIC_STALE_S:.0f} s (ultrasonic_node, the car board's power?)"
+                break
             t = time.monotonic() - t0
             if t > limit:
                 why = f"only {done * 100:.0f} cm after {limit:.0f} s (are the wheels armed?)"
@@ -326,7 +344,7 @@ class MotionNode(Node):
             if g.onto_slope and g.rise_by_m > 0.0 and done >= g.rise_by_m and risen < 3:
                 why = f"the nose did not rise within {g.rise_by_m * 100:.0f} cm"
                 break
-            if watch and self.sonic is not None:
+            if watch:
                 rng, began = self.sonic
                 if began > stamp0 + settle and math.isfinite(rng):
                     gap = rng - self.face[g.way]

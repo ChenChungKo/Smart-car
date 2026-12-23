@@ -11,6 +11,7 @@ The car has no wheel encoders, so this is dead reckoning, the same as the car's 
     (0.84) of its floor speed, going down DOWN_SCALE (1.19); the way along the slope counts cos(pitch) on the floor and
     sin(climb) up. The height above the floor goes in /odom's pose z (not in the TF: base_footprint stays on the floor;
     imu_node lifts base_link by it). It is set back to 0 when the car stands level within 3 cm of the floor.
+Without /base/cmd_applied for CMD_STALE_S (base_node has ended, the wheels stand) it stands still.
 It drifts: drives are off by a few percent; the speed model was fitted at full drive power (car_nav.json forward_mps,
 0.16 m/s: a drive at that speed gets the very wheel duties the car's tools use), so slower commands are off by more.
 Something that sees the arena (tags now, the lidar later) has to correct it, through map -> odom.
@@ -36,6 +37,7 @@ ramp = tool("ramp_track")             # SLOPE_DEG, LEVEL_DEG, UP_SCALE, DOWN_SCA
 SPEED_AT_V = (7.4, 1.148, 0.145)      # V, scale there, more per V
 SPEED_LIMITS = (0.95, 1.25)
 START_LOSS_M = 0.012
+CMD_STALE_S = 0.5
 
 
 def speed_scale(volts: float | None) -> float:
@@ -68,6 +70,7 @@ class OdomNode(Node):
         self.z = 0.0                                  # m above the floor (on a ramp)
         self.volts = None
         self.cmd = (0.0, 0.0, 0.0)
+        self.cmd_t = 0.0                              # time.monotonic() of the last /base/cmd_applied
         self.last = time.monotonic()
         self.create_subscription(TwistStamped, "base/cmd_applied", self._on_cmd, 10)
         self.create_subscription(Imu, "imu/data", self._on_imu, 50)
@@ -78,6 +81,7 @@ class OdomNode(Node):
 
     def _on_cmd(self, msg: TwistStamped) -> None:
         self.cmd = (msg.twist.linear.x, msg.twist.linear.y, msg.twist.angular.z)
+        self.cmd_t = time.monotonic()
 
     def _on_imu(self, msg: Imu) -> None:
         yaw = yaw_of(msg.orientation)
@@ -95,7 +99,8 @@ class OdomNode(Node):
     def _tick(self) -> None:
         now = time.monotonic()
         dt, self.last = min(now - self.last, 0.2), now
-        vx, vy, wz = self.cmd
+        # base_node sends it 20 times a second, standing too: silent, it has ended and the wheels stand
+        vx, vy, wz = self.cmd if now - self.cmd_t < CMD_STALE_S else (0.0, 0.0, 0.0)
         imu_ok = self.imu_t is not None and now - self.imu_t < 0.5
         if imu_ok:
             yaw = self.imu_yaw - self.imu_yaw0

@@ -123,6 +123,7 @@ def _lidar(context):
 def generate_launch_description() -> LaunchDescription:
     armed = LaunchConfiguration("armed")
     return LaunchDescription([
+        # every argument before the first function that asks for one: they run in this order
         DeclareLaunchArgument("armed", default_value="false"),
         DeclareLaunchArgument("cameras", default_value="gimbal"),
         DeclareLaunchArgument("csi", default_value="front,rear"),
@@ -131,6 +132,11 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument("ekf", default_value="true"),
         DeclareLaunchArgument("map", default_value="latest"),
         DeclareLaunchArgument("tilt", default_value="true"),
+        DeclareLaunchArgument("lidar", default_value="none"),
+        DeclareLaunchArgument("lidar_driver", default_value="official"),
+        DeclareLaunchArgument("lidar_port", default_value=LIDAR_PORT),
+        DeclareLaunchArgument("lidar_pose", default_value="0,0,0.15,0"),
+        DeclareLaunchArgument("lidar_range_min", default_value="0.03"),
         OpaqueFunction(function=_model),
         Node(package="car_bringup", executable="battery_node", output="screen"),
         Node(package="car_bringup", executable="ultrasonic_node", output="screen"),
@@ -140,11 +146,6 @@ def generate_launch_description() -> LaunchDescription:
         Node(package="car_bringup", executable="motion_node", output="screen"),
         Node(package="car_bringup", executable="lap_node", output="screen"),
         OpaqueFunction(function=_cameras),
-        DeclareLaunchArgument("lidar", default_value="none"),
-        DeclareLaunchArgument("lidar_driver", default_value="official"),
-        DeclareLaunchArgument("lidar_port", default_value=LIDAR_PORT),
-        DeclareLaunchArgument("lidar_pose", default_value="0,0,0.15,0"),
-        DeclareLaunchArgument("lidar_range_min", default_value="0.03"),
         OpaqueFunction(function=_lidar),
         OpaqueFunction(function=_arena_map),
         OpaqueFunction(function=_rviz),

@@ -5,8 +5,9 @@ as tools/gimbal_survey.py uses it). The sensor sits on the gimbal, so its frame 
 Out of range -> +inf (REP 117).
 
 gpiozero's distance waits until it has echoes; with the car board unpowered (S1 off, or a bench supply straight into
-the Pi) none ever come and it waits for good. So the reading runs on its own thread, and only fresh readings are
-published; while there are none the node says so once.
+the Pi) none ever come and it waits for good; when they stop coming later on, it repeats its last readings. So the
+reading runs on its own thread, and only readings with an echo in the last STALE_S are published; while there are
+none the node says so once and /ultrasonic is silent (motion_node then stops a drive that watches it).
 """
 from __future__ import annotations
 
@@ -43,7 +44,7 @@ class UltrasonicNode(Node):
     def _read_loop(self) -> None:
         while not self.halt.is_set():
             cm = self.sonic.get_distance()         # blocks while there are no echoes
-            self.reading = (cm, time.monotonic())
+            self.reading = (cm, time.monotonic() - self.sonic.echo_age())
             self.halt.wait(0.05)
 
     def _tick(self) -> None:

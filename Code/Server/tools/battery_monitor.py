@@ -19,15 +19,19 @@ import argparse
 import json
 import statistics
 import subprocess
+import sys
 import time
 from collections import deque
 from pathlib import Path
 
 SERVER = Path(__file__).resolve().parents[1]
+if str(SERVER) not in sys.path:
+    sys.path.append(str(SERVER))
+from adc import NO_BATTERY_V  # noqa: E402  低於這個電壓 = 電池輸入端沒有電（例如電源供應器直接接 Pi）
+
 PERCENT_TABLE = [(8.40, 100), (8.20, 90), (8.00, 80), (7.80, 70), (7.60, 60), (7.40, 50), (7.20, 35),
                  (7.00, 20), (6.80, 10), (6.60, 5), (6.40, 0)]
 HISTORY_S = 600
-NO_BATTERY_V = 5.5      # 低於這個電壓 = 電池輸入端沒有電 (例如電源供應器直接接 Pi)
 TEMP_WARN_C, TEMP_HOT_C = 70.0, 80.0    # Pi 5 在 85°C 開始降頻
 
 

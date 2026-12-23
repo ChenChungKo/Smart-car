@@ -38,6 +38,7 @@ from car_bringup.car_server import car_nav
 from imu import G, Gy95t   # Code/Server/imu.py
 
 DEG = math.pi / 180.0
+WARN_EVERY_S = 30.0          # no IMU at the start: said after 5 s, then this often
 
 
 def quaternion(roll: float, pitch: float, yaw: float) -> tuple[float, float, float, float]:
@@ -93,12 +94,15 @@ class ImuNode(Node):
 
     def _measure_bias(self, seconds: float, wait_s: float) -> tuple[float, float, float]:
         """Gyro bias (rad/s, car axes) from the first `seconds` the car stands still within `wait_s`; zero (and a
-        warning) if it never does."""
-        end = time.monotonic() + 5.0
-        while self.imu.latest() is None and time.monotonic() < end:
+        warning) if it never does. Without an IMU it waits until there is one."""
+        said = time.monotonic() - WARN_EVERY_S + 5.0
+        while self.imu.latest() is None:              # not plugged in: imu.Gy95t opens the port again every second
+            if not rclpy.ok():
+                raise ExternalShutdownException()
+            if time.monotonic() - said > WARN_EVERY_S:
+                said = time.monotonic()
+                self.get_logger().warn(f"the IMU sends nothing on {self.imu.port} (plugged in?): waiting for it")
             time.sleep(0.05)
-        if self.imu.latest() is None:
-            raise RuntimeError(f"the IMU sends nothing on {self.imu.port}")
         give_up, tries, std = time.monotonic() + max(wait_s, seconds), 0, float("nan")
         while True:
             rows, accs, last, end = [], [], None, time.monotonic() + seconds
@@ -203,13 +207,15 @@ class ImuNode(Node):
 
 def main() -> None:
     rclpy.init()
-    node = ImuNode()
+    node = None
     try:
+        node = ImuNode()
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
-        node.destroy_node()
+        if node is not None:
+            node.destroy_node()
         rclpy.try_shutdown()
 
 

@@ -7,7 +7,7 @@
 2. 模式不是 0x73 就切到 0x73（使用存在模組裡的手動磁場校正、關閉自動校正；不存檔，斷電後回到 0x7A）；
 3. 用車上的安裝方向開 tools/gy95t_viewer.py（X 軸朝車尾、反轉 Yaw、反轉 Roll）。
    右側相機區一開始顯示雲台相機（tools/camera_panel.py，按鈕切換前/後/左/右/關閉）。
-   注意：檢視器開著某支相機時，其他程式（巡邏、繞圈）就開不了那支；要跑車時先按「關閉」。
+   跑車程式或 ROS 啟動時，檢視器會自己讓出 IMU 和相機，結束後接回來；它們已經在跑時，不動 IMU 的設定（不切 0x73）。
 已經有檢視器開著這顆時只提示，不重複開。
 """
 import glob
@@ -46,7 +46,11 @@ def main():
         message(f"車上 IMU 的檢視器已經開著了（{tty}）。\n請在上方工作列找「GY-95T 檢視器」。")
         return
     note = ""
+    from camera_panel import car_program
+    busy = car_program()
     try:
+        if busy:
+            raise RuntimeError(f"{busy} 正在用 IMU，不切換模式")
         import serial
         from imu_regs import DEFAULT_STREAM, frame, read_regs, write_reg
         with serial.Serial(paths[0], 115200, timeout=0.05) as port:
@@ -64,7 +68,7 @@ def main():
         print(note)
     os.chdir(SERVER)
     os.execv(sys.executable, [sys.executable, str(SERVER / "tools" / "gy95t_viewer.py"),
-                              "--port", tty, "--model", "95t", *MOUNT])
+                              "--port", tty, "--model", "95t", "--mode06", "0x73", *MOUNT])
 
 
 if __name__ == "__main__":

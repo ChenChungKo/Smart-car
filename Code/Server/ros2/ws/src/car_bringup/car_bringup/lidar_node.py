@@ -36,6 +36,8 @@ from rclpy.node import Node
 from sensor_msgs.msg import LaserScan
 from std_srvs.srv import SetBool
 
+from car_bringup.lidar_off import motor_command
+
 PACKET = 58
 POINTS = 16
 GAP = 0.3          # s without packets: the turn under way is incomplete
@@ -60,14 +62,6 @@ def parse(buf: bytearray):
         yield a0, (a1 - a0) % 360.0, p[3] * 256 + p[4], pts
         i += PACKET
     del buf[:i]
-
-
-def motor_command(on: bool) -> bytes:
-    d = bytearray(188)
-    d[0:3] = b"\xA5\x5A\x55"
-    d[184], d[185] = (0x01, 0x01) if on else (0x03, 0x00)
-    d[186:188] = b"\xFA\xFB"
-    return bytes(d)
 
 
 class LidarNode(Node):

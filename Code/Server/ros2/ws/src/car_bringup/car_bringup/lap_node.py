@@ -49,6 +49,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 from car_bringup.bag_recorder import BagRecorder
 from car_bringup.car_server import CAR_DIR, car_nav, tool
+from car_bringup.motion_node import NO_SONIC
 
 rl = tool("ramp_lap")                # puts Code/Server/tools on sys.path itself (this node's own process)
 import explore_map as em             # noqa: E402
@@ -62,6 +63,7 @@ SETTLE_S = 1.0                       # standing after a move before the filter i
 POSE_SIGMA_M, YAW_SIGMA_DEG = 0.035, 3.0      # the filter is believed when its 1 sigma is within these: the tool's
                                               # THERE_M (12/11: standing in front of the ramp it stays 2.7-3.1 cm)
 FILTER_STALE_S = 1.0
+MOTION_SILENT_S = 3.0                # a move without feedback this long: motion_node has ended (it pauses < 1 s itself)
 LOOK_PANS = (-90.0, -45.0, 0.0, 45.0, 90.0)   # the tool's look
 ALIGN_STRAFES = 4                    # strafes onto the line at most (12/14: a strafe plus the echo is good to ~1.5 cm, the
                                      # line wants 1 cm: two were not always enough)
@@ -130,6 +132,8 @@ class RosCar:
         if rise_by is not None:
             goal.onto_slope, goal.rise_by_m = True, float(rise_by)
         r = self.node.call(self.node.drive_client, goal, f"{way} {d * 100:.0f} cm")
+        if r.why.startswith(NO_SONIC):               # not a thing in the way to look at again: it cannot watch any more
+            raise rl.Trouble(f"{way}: {r.why}")
         return r.moved_m, math.radians(r.turned_deg), (r.why or None)
 
     def over(self, aim: float):
@@ -468,7 +472,8 @@ class RosLap(rl.Lap):
             v = self.node.battery_v()
             self.say(f"\nlap {k} of {count}, battery {v} V")
             if v is None or v < em.MIN_BATTERY_V:
-                raise rl.Trouble("the battery is low (or no /battery: the car board is off)")
+                raise rl.Trouble("no battery reading (is the battery in, S1 on?)" if v is None else
+                                 f"the battery is low: {v} V, a lap needs {em.MIN_BATTERY_V} V")
             t0 = time.monotonic()
             self.node.lap_no = k
             self.doing(f"第 {k} 圈開始")
@@ -547,7 +552,9 @@ class LapNode(Node):
         self.front = (m, time.monotonic())
 
     def _on_battery(self, m: BatteryState) -> None:
-        self.battery = (float(m.voltage), time.monotonic())
+        """No battery, or no reading (then the voltage is NaN, which no comparison catches): None."""
+        volts = float(m.voltage) if m.present and math.isfinite(m.voltage) else None
+        self.battery = (volts, time.monotonic())
 
     def filtered(self):
         """(x, y, yaw, 1 sigma m (the larger axis), 1 sigma yaw rad) from the filter, or None if it is silent."""
@@ -588,7 +595,7 @@ class LapNode(Node):
             self.front_sub, self.front = None, None
 
     def battery_v(self):
-        if self.battery is None or time.monotonic() - self.battery[1] > 5.0:
+        if self.battery is None or self.battery[0] is None or time.monotonic() - self.battery[1] > 5.0:
             return None
         return round(self.battery[0], 2)
 
@@ -604,13 +611,25 @@ class LapNode(Node):
             time.sleep(min(0.05, max(end - time.monotonic(), 0.0)))
 
     def call(self, client: ActionClient, goal, what: str):
-        """Send a move to motion_node and wait for it; a cancel of the lap cancels it."""
+        """Send a move to motion_node and wait for it; a cancel of the lap cancels it. motion_node sends feedback 20
+        times a second during a move: silent for MOTION_SILENT_S, it is taken as gone and the lap ends (base_node stops
+        the wheels 0.5 s after the last command)."""
         self.check()
         if not client.wait_for_server(timeout_sec=3.0):
             raise rl.Trouble(f"{what}: motion_node does not answer")
-        sent = client.send_goal_async(goal)
-        while not sent.done():
+        heard = [time.monotonic()]
+
+        def alive(_feedback) -> None:
+            heard[0] = time.monotonic()
+
+        def still_there() -> None:
+            if time.monotonic() - heard[0] > MOTION_SILENT_S:
+                raise rl.Trouble(f"{what}: motion_node silent for {MOTION_SILENT_S:.0f} s (has it ended?)")
             time.sleep(0.02)
+
+        sent = client.send_goal_async(goal, feedback_callback=alive)
+        while not sent.done():
+            still_there()
         handle = sent.result()
         if not handle.accepted:
             raise rl.Trouble(f"{what}: motion_node refused it (another move running?)")
@@ -618,14 +637,17 @@ class LapNode(Node):
         while not done.done():
             if self.goal is not None and self.goal.is_cancel_requested:
                 handle.cancel_goal_async()
+                heard[0] = time.monotonic()
                 while not done.done():
-                    time.sleep(0.02)
+                    still_there()
                 raise Cancelled("cancelled")
-            time.sleep(0.02)
+            still_there()
         return done.result().result
 
     def stop_wheels(self) -> None:
         from geometry_msgs.msg import Twist
+        if not rclpy.ok():                  # Ctrl+C: nothing can be sent any more; base_node stops the wheels itself
+            return
         for _ in range(3):
             self.cmd_pub.publish(Twist())
 
@@ -706,7 +728,8 @@ class LapNode(Node):
             goal.abort()
         finally:
             self.stop_wheels()
-            self.pan_pub.publish(Float64(data=0.0))
+            if rclpy.ok():                                          # not after Ctrl+C: the log and the bag still get closed
+                self.pan_pub.publish(Float64(data=0.0))
             if rec is not None:
                 time.sleep(1.0)                                     # the car standing still, in the bag too
                 rec.stop()

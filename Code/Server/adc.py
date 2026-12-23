@@ -2,6 +2,8 @@ import smbus  # Import the smbus module for I2C communication
 import time  # Import the time module for sleep functionality
 from parameter import ParameterManager  # Import the ParameterManager class from the parameter module
 
+NO_BATTERY_V = 5.5  # Below this there is no battery (or its switch S1 is off): a 2S pack is 6.0-8.4 V, without one the ADC reads about 0 or fails
+
 class ADC:
     def __init__(self):
         """Initialize the ADC class."""

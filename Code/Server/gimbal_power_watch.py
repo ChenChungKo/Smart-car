@@ -5,7 +5,7 @@ The car has two switches (Freenove tutorial, chapter 3): S1 = power main switch 
 sensors and the battery ADC), S2 = motor and servo power switch. The Pi can stay on from its own USB-C supply. A servo
 that gets power with no command stays wherever it is, and gimbal-center.service only runs once, at boot.
 
-The program reads the battery voltage through the ADC (S1 on: 5 V or more; off: no reading), two readings in a row
+The program reads the battery voltage through the ADC (S1 on: adc.NO_BATTERY_V or more; off: no reading), two readings in a row
 each way. The ADC cannot tell S2. So when S1 goes on, the gimbal is centred and the pulses are KEPT for HOLD_S seconds
 (a servo powered later by S2 then goes straight to the centre), and only then released so it does not buzz. Switch
 S1, then S2, within that time. If S2 is switched alone later, run gimbal_center.py by hand.
@@ -23,10 +23,11 @@ import time
 
 from gimbal_center import main as center_gimbal
 from servo import Servo
+from adc import NO_BATTERY_V
 from safe_surround_cruise import read_battery_voltage
 
 HOLD_S = 60.0    # keep the centre pulses this long after S1 goes on: time to switch S2
-ON_V = 5.0       # the 2S pack is 6-8.4 V; the ADC reads about 0 (or fails) with the battery switch off
+ON_V = NO_BATTERY_V   # the ADC reads about 0 (or fails) with the battery switch off
 POLL_S = 2.0
 
 
