@@ -11,6 +11,11 @@
       /dev/shm/car_live.json  正在跑的那一趟的資料夾、IMU、馬達指令（每 0.1 秒）
       live.json、live_map.png 正在做什麼、車子位置、軌跡、路線；地圖（跑完後留著最後的畫面）
       地圖下面的按鈕就是開這些程式（等於在終端機下指令）和停止（等於 Ctrl+C）；關掉視窗也會停止由按鈕開的程式。
+  ROS 2 的 gui_bridge 節點（ros2/run.sh ros2 launch car_bringup car.launch.py）：同樣的 car_live.json、live.json，資料夾在
+      /dev/shm/car_ros；地圖是 arena.png 和 lidar.png。停止按鈕停不了 ROS。
+地圖上面的兩個按鈕只切換畫面，不會開關光達或 ROS：
+  場地地圖  已知的牆、標籤、起點，加上車子程式建的圖；位置用標籤定的。原點 = 場地左下角
+  光達地圖  slam_toolbox 只用光達建的圖，不畫已知的牆和標籤；自動縮放。原點 = 車子起跑的位置（要用 lidar:=both 或 slam 啟動）
 「正在跑」= 最新一趟的 control.jsonl 在 3 秒內有更新。沒有在跑時只顯示空的場地（外框、標籤、起點）。
 """
 from __future__ import annotations
@@ -44,6 +49,13 @@ REFRESH_MS = 100
 SHARED = Path("/dev/shm/car_live.json")
 LIVE_CELL_PX, LIVE_MARGIN_M, LIVE_CELL_M = 4, 0.15, 0.01       # live_map.png（tools/live_view.py SCALE，stop_map 的格子）
 RAMP = (200, 120, 0)
+VIEW_OPEN = Path("/dev/shm/car_view_open")       # 每秒碰一下：ROS 的 gui_bridge 看到才寫資料，視窗關著就不花 CPU
+VIEWS = {"arena": "場地地圖", "lidar": "光達地圖"}
+LEGEND = {"arena": "橘線 = 走過的軌跡　綠線 = 規劃路線　紅 = 有東西　綠底 = 看過是空的　深灰 = 還沒看過　藍綠 = 剛看到，還沒進地圖　藍扇形 = 雲台　藍 = 坡道",
+          "lidar": "只畫光達看到的　紅 = 有東西　綠底 = 看過是空的　深灰 = 還沒看過　橘線 = 走過的軌跡　十字 = 起跑的位置（0, 0）"}
+NO_ROS = "光達地圖要用 ROS 2：\n在終端機啟動 car.launch.py，\n加上 lidar:=both"
+GRID_STEPS_M = (0.1, 0.25, 0.5, 1.0, 2.0, 5.0)   # 光達地圖的格線：取間隔不小於 GRID_PX 的第一個
+GRID_PX, FIT_M = 45, 0.25                        # 光達地圖的範圍取到 FIT_M 的倍數：不會每次多看到一點就縮放一次
 GUI_LOG = SERVER / "route_follow_debug" / "gui_run.log"
 PROGRAMS = {          # 按鈕：(指令, 開始前的提醒)
     "開始建圖": (["tools/explore_map.py", "--arm", "--stops", "20", "--no-window"],
@@ -65,13 +77,21 @@ class MapPanel:
         """side：放「正在做什麼、位置」的框（相機下面）；沒有就放在地圖下面。gimbal：servo_view.Gimbal，跑車時在車上畫雲台朝哪裡。"""
         self.size, self.side, self.gimbal = size, side, gimbal
         self.frame = tk.Frame(parent, bg=bg)
-        self.view = tk.Label(self.frame, bg="#111", bd=0)
+        self.showing = tk.StringVar(value="arena")
+        top = tk.Frame(self.frame, bg=bg)
+        top.pack(fill="x", pady=(0, 4))
+        for name, text in VIEWS.items():
+            tk.Radiobutton(top, text=text, value=name, variable=self.showing, command=self._switch, indicatoron=False,
+                           bg="#333", fg="#ddd", selectcolor="#2f6db5", activebackground="#444", activeforeground="white",
+                           bd=1, padx=10, pady=2).pack(side="left", padx=(0, 6))
+        # 沒有地圖時，原因寫在畫面中間（compound：字疊在圖上）
+        self.view = tk.Label(self.frame, bg="#111", bd=0, fg="#ddd", compound="center", font=(font[0], font[1] + 4), wraplength=size - 40)
         self.view.pack()
         self.status = tk.Label(side or self.frame, text="", fg=fg if side else "#9a9a9a", bg=bg, font=side_font or font,
                                anchor="w", justify="left", wraplength=side_width or size)
         self.status.pack(fill="x")
-        tk.Label(self.frame, text="橘線 = 走過的軌跡　綠線 = 規劃路線　紅 = 有東西　綠底 = 看過是空的　深灰 = 還沒看過　藍綠 = 剛看到，還沒進地圖　藍扇形 = 雲台　藍 = 坡道",
-                 fg="#777", bg=bg, font=font, anchor="w", justify="left", wraplength=size).pack(fill="x")
+        self.legend = tk.Label(self.frame, text=LEGEND["arena"], fg="#777", bg=bg, font=font, anchor="w", justify="left", wraplength=size)
+        self.legend.pack(fill="x")
         bar = tk.Frame(self.frame, bg=bg)
         bar.pack(fill="x", pady=(4, 0))
         self.proc, self.running, self.message = None, False, ""
@@ -88,8 +108,12 @@ class MapPanel:
         self.k = (size - 2 * self.pad) / (max(aw, ah) + 2 * WALL_M)     # 像素 / 公尺
         self._reset(None)
         self._img = None
-        self._last_scan = 0.0
+        self._last_scan = self._last_touch = 0.0
         self.frame.after(REFRESH_MS, self._tick)
+
+    def _switch(self):
+        self.legend.config(text=LEGEND[self.showing.get()])
+        self.dirty = True
 
     # ---- starting and stopping ----------------------------------------------------------------------
     def start(self, name):
@@ -112,8 +136,12 @@ class MapPanel:
     def stop(self, own=False):
         """等於在那支程式按 Ctrl+C。own：只停由這裡開的。"""
         pid = self.proc.pid if self.proc is not None and self.proc.poll() is None else None
-        if pid is None and not own and self._fresh(self._shared()):
-            pid = self._shared()["pid"]
+        if pid is None and not own:
+            s = self._shared()
+            if self._fresh(s) and s.get("ros"):      # 它的 pid 是容器裡的號碼，在這裡是別的程式
+                messagebox.showinfo("車子程式", "這個按鈕停不了 ROS 2。\n\n停車：teleop_panel 的「停止」。\n結束 ROS：在它的終端機按 Ctrl+C。")
+                return
+            pid = s["pid"] if self._fresh(s) else None
         if pid is not None:
             try:
                 os.kill(pid, signal.SIGINT)
@@ -129,7 +157,7 @@ class MapPanel:
 
     @staticmethod
     def _fresh(s) -> bool:
-        return bool(s) and time.time() - s["t"] < LIVE_S and Path(f"/proc/{s['pid']}").exists()
+        return bool(s) and time.time() - s["t"] < LIVE_S and (bool(s.get("ros")) or Path(f"/proc/{s['pid']}").exists())
 
     # ---- following a run ---------------------------------------------------------------------------
     def _reset(self, run):
@@ -138,6 +166,9 @@ class MapPanel:
         self.trail, self.pose, self.row, self.path = [], None, None, None
         self.log, self.map_name = None, None
         self.live, self.live_stamp, self.map_stamp, self.cells = None, None, None, None      # live.json 的內容、live_map.png
+        self.cells_at = (LIVE_CELL_M, -LIVE_MARGIN_M, -LIVE_MARGIN_M)      # self.cells 的格子大小、左下角在場地的哪裡（公尺）
+        self.lidar_cells, self.lidar_at, self.lidar_stamp, self.lidar_pose = None, None, None, None    # 光達地圖（ROS），自己的座標
+        self.lidar_seen, self.lidar_base = None, None                      # 看過的範圍（左下角、右上角，公尺）；畫好的底圖
         self.look, self.look_stamp, self.pan = None, None, None      # 這一站已經看到、還沒進地圖的（preview.png）；雲台左右
         self.dirty = True
 
@@ -190,7 +221,7 @@ class MapPanel:
         if not running and self.live is None:
             return False
         if running:
-            self.row = dict(pwm=s["pwm"], armed=True) if s.get("pwm") else None
+            self.row = dict(pwm=s["pwm"], armed=s.get("armed", True)) if s.get("pwm") else None
         else:
             self.row = None
         try:
@@ -203,7 +234,9 @@ class MapPanel:
                 self.path = ([at[:2]] if at and self.live["path"] else []) + [q[:2] for q in self.live["path"]]
                 if not running or not s.get("at"):
                     self.pose = at
-            t = (self.run / "live_map.png").stat().st_mtime_ns
+                if self.live.get("ros"):
+                    self._read_ros_maps()
+            t = self.map_stamp if self.live is not None and self.live.get("ros") else (self.run / "live_map.png").stat().st_mtime_ns
             if t != self.map_stamp:
                 m = cv2.imread(str(self.run / "live_map.png"))[LIVE_CELL_PX // 2::LIVE_CELL_PX, LIVE_CELL_PX // 2::LIVE_CELL_PX]
                 cells = np.full(m.shape, UNSEEN, np.uint8)
@@ -215,6 +248,11 @@ class MapPanel:
             pass                           # 還沒寫，下次再讀
         if running and s.get("at") and s["at"] != self.pose:         # 兩次定位之間：馬達指令和陀螺儀估的（live_view._move）
             self.pose, self.dirty = s["at"], True
+        if running and s.get("ros"):
+            if not s.get("at") and self.pose is not None:            # 不知道在哪裡：不留在舊的位置
+                self.pose, self.dirty = None, True
+            if s.get("lidar_at") != self.lidar_pose:
+                self.lidar_pose, self.dirty = s.get("lidar_at"), True
         pan = self.gimbal.pan if running and self.gimbal is not None else None
         if pan != self.pan:
             self.pan, self.dirty = pan, True
@@ -231,6 +269,30 @@ class MapPanel:
             except OSError:
                 self.look = None
         return running or self._live_run() is None
+
+    def _read_ros_maps(self):
+        """gui_bridge 的兩張圖：一格一點，254 空的、0 有東西、205 還不知道。"""
+        for name, had in (("arena", self.map_stamp), ("lidar", self.lidar_stamp)):
+            info = self.live["maps"].get(name)
+            stamp = info and info["stamp"]
+            if stamp == had:
+                continue
+            cells = at = None
+            if info:
+                m = cv2.imread(str(self.run / f"{name}.png"), cv2.IMREAD_GRAYSCALE)
+                if m is None:
+                    continue
+                cells = np.full((*m.shape, 3), UNSEEN, np.uint8)
+                cells[m == 254] = SEEN_FREE
+                cells[m == 0] = OCC
+                at = (info["res"], *info["origin"])
+            if name == "arena":
+                self.cells, self.cells_at, self.map_stamp = cells, at, stamp
+            else:
+                self.lidar_cells, self.lidar_at, self.lidar_stamp, self.lidar_seen = cells, at, stamp, None
+                if cells is not None and (m != 205).any():
+                    (res, ox, oy), rows, cols = at, np.flatnonzero((m != 205).any(1)), np.flatnonzero((m != 205).any(0))
+                    self.lidar_seen = ((ox + cols[0] * res, oy + (len(m) - 1 - rows[-1]) * res), (ox + (cols[-1] + 1) * res, oy + (len(m) - rows[0]) * res))
 
     def _poll(self):
         if self._poll_live():
@@ -274,6 +336,67 @@ class MapPanel:
     def px(self, x, y):
         return (int(round(self.pad + (x + WALL_M) * self.k)), int(round(self.size - self.pad - (y + WALL_M) * self.k)))
 
+    def _car(self, img, px, pose) -> np.ndarray:
+        x, y, yaw = pose
+        c, s = math.cos(yaw), math.sin(yaw)
+        hl, hw = self.half
+        box = np.array([px(x + c * a - s * b, y + s * a + c * b) for a, b in ((hl, hw), (hl, -hw), (-hl, -hw), (-hl, hw))], np.int32)
+        shade = img.copy()                         # 車身半透明：底下最近走過的軌跡看得到
+        cv2.fillPoly(shade, [box], (90, 90, 90))
+        img = cv2.addWeighted(shade, 0.55, img, 0.45, 0)
+        cv2.polylines(img, [box], True, CARC, 2, cv2.LINE_AA)
+        cv2.arrowedLine(img, px(x, y), px(x + c * hl * 1.3, y + s * hl * 1.3), (0, 215, 255), 2, cv2.LINE_AA, tipLength=0.35)
+        return img
+
+    def _render_lidar(self):
+        """slam_toolbox 的地圖，縮放到剛好放得下看過的地方、車子和軌跡；沒有就是 None。"""
+        if self.lidar_cells is None:
+            return None
+        trail = [q[:2] for q in self.live["lidar"]["trail"]] + ([self.lidar_pose[:2]] if self.lidar_pose else [])
+        seen = self.lidar_seen                     # 要放進畫面的範圍（公尺）：左下角、右上角
+        lo, hi = ([seen[0]], [seen[1]]) if seen is not None else ([], [])
+        if trail:
+            lo.append(np.min(trail, 0) - self.half[0])
+            hi.append(np.max(trail, 0) + self.half[0])
+        if not lo:
+            return None
+        lo = np.floor(np.min(lo, 0) / FIT_M) * FIT_M
+        hi = np.ceil(np.max(hi, 0) / FIT_M) * FIT_M
+        k = (self.size - 2 * self.pad) / max(*(hi - lo), 4 * FIT_M)
+        mid = (lo + hi) / 2
+
+        def px(x, y):
+            return int(round(self.size / 2 + (x - mid[0]) * k)), int(round(self.size / 2 - (y - mid[1]) * k))
+        key = (self.lidar_stamp, k, *mid)
+        if self.lidar_base is None or self.lidar_base[0] != key:      # 地圖約一秒一張，車子一秒畫十次：底圖留著用
+            self.lidar_base = key, self._lidar_map(px, k, mid)
+        img = self.lidar_base[1].copy()
+        if len(trail) > 1:
+            cv2.polylines(img, [np.array([px(*q) for q in trail], np.int32)], False, TRAIL, 2, cv2.LINE_AA)
+        return self._car(img, px, self.lidar_pose) if self.lidar_pose else img
+
+    def _lidar_map(self, px, k, mid) -> np.ndarray:
+        """底圖：地圖、格線、起跑的位置、比例尺（一格的長度）。"""
+        S, cells, (res, ox, oy) = self.size, self.lidar_cells, self.lidar_at
+        if res * k < 1.5:                          # 一格不到一點半：牆加粗，縮小後才不會斷掉
+            wall = cv2.dilate((cells == OCC).all(2).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+            cells = cells.copy()
+            cells[wall] = OCC
+        to = np.array([[res * k, 0, S / 2 + (ox - mid[0]) * k], [0, res * k, S / 2 - (oy + len(cells) * res - mid[1]) * k]], float)
+        img = cv2.warpAffine(cells, to, (S, S), flags=cv2.INTER_NEAREST, borderValue=UNSEEN)
+        step = next((g for g in GRID_STEPS_M if g * k >= GRID_PX), GRID_STEPS_M[-1])
+        half = S / 2 / k
+        for axis in (0, 1):
+            for g in np.arange(math.ceil((mid[axis] - half) / step) * step, mid[axis] + half, step):
+                a = px(g, mid[1])[0] if axis == 0 else px(mid[0], g)[1]
+                cv2.line(img, (a, 0) if axis == 0 else (0, a), (a, S) if axis == 0 else (S, a), GRID, 1)
+        cv2.drawMarker(img, px(0, 0), (180, 180, 180), cv2.MARKER_CROSS, 14, 2, cv2.LINE_AA)
+        x, y, w = 12, S - 14, int(round(step * k))
+        cv2.rectangle(img, (x - 6, y - 24), (x + w + 6, y + 8), (30, 30, 30), -1)
+        cv2.polylines(img, [np.array([(x, y - 5), (x, y), (x + w, y), (x + w, y - 5)], np.int32)], False, CARC, 1, cv2.LINE_AA)
+        cv2.putText(img, f"{step * 100:.0f} cm" if step < 1 else f"{step:.0f} m", (x, y - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.42, CARC, 1, cv2.LINE_AA)
+        return img
+
     def _render(self) -> np.ndarray:
         S, k = self.size, self.k
         img = np.full((S, S, 3), 30, np.uint8)
@@ -287,8 +410,8 @@ class MapPanel:
             cells[new & (self.look == 2)] = LOOK_OCC
         if cells is not None:
             ny, nx = cells.shape[:2]
-            a = self.px(-LIVE_MARGIN_M, ny * LIVE_CELL_M - LIVE_MARGIN_M)
-            b = self.px(nx * LIVE_CELL_M - LIVE_MARGIN_M, -LIVE_MARGIN_M)
+            res, ox, oy = self.cells_at
+            a, b = self.px(ox, oy + ny * res), self.px(ox + nx * res, oy)
             to = np.array([[(b[0] - a[0]) / nx, 0, a[0]], [0, (b[1] - a[1]) / ny, a[1]]], float)
             img = cv2.warpAffine(cells, to, (S, S), flags=cv2.INTER_NEAREST, borderValue=(30, 30, 30))
             img[:y0] = 30; img[y1 + 1:] = 30; img[:, :x0] = 30; img[:, x1 + 1:] = 30
@@ -370,39 +493,44 @@ class MapPanel:
             img = cv2.addWeighted(shade, 0.22, img, 0.78, 0)
             cv2.polylines(img, [fan], True, FAN, 1, cv2.LINE_AA)
         if self.pose:
-            x, y, yaw = self.pose
-            c, s = math.cos(yaw), math.sin(yaw)
-            hl, hw = self.half
-            box = [self.px(x + c * a - s * b, y + s * a + c * b) for a, b in ((hl, hw), (hl, -hw), (-hl, -hw), (-hl, hw))]
-            shade = img.copy()                     # 車身半透明：底下最近走過的軌跡看得到
-            cv2.fillPoly(shade, [np.array(box, np.int32)], (90, 90, 90))
-            img = cv2.addWeighted(shade, 0.55, img, 0.45, 0)
-            cv2.polylines(img, [np.array(box, np.int32)], True, CARC, 2, cv2.LINE_AA)
-            cv2.arrowedLine(img, self.px(x, y), self.px(x + c * hl * 1.3, y + s * hl * 1.3), (0, 215, 255), 2,
-                            cv2.LINE_AA, tipLength=0.35)
+            img = self._car(img, self.px, self.pose)
             sig = (self.row or {}).get("sigma_cm")
             if sig:
-                cv2.circle(img, self.px(x, y), max(2, int(sig / 100 * k)), (0, 215, 255), 1, cv2.LINE_AA)
+                cv2.circle(img, self.px(*self.pose[:2]), max(2, int(sig / 100 * k)), (0, 215, 255), 1, cv2.LINE_AA)
         return img
 
     def _tick(self):
         try:
+            if time.monotonic() - self._last_touch > 1.0:
+                self._last_touch = time.monotonic()
+                VIEW_OPEN.touch()
             self._poll()
             if self.dirty or self._img is None:
                 self.dirty = False
-                rgb = cv2.cvtColor(self._render(), cv2.COLOR_BGR2RGB)
-                self._img = ImageTk.PhotoImage(Image.fromarray(rgb))
-                self.view.config(image=self._img)
-                self.status.config(text=self._status_text())
+                text, img = self._status_text(), None
+                if self.showing.get() == "arena":
+                    img, note = self._render(), ""
+                else:
+                    img = self._render_lidar()
+                    note = "" if img is not None else text
+                    text = text if img is not None else ""
+                if img is None:
+                    img = np.full((self.size, self.size, 3), 30, np.uint8)
+                self._img = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)))
+                self.view.config(image=self._img, text=note)
+                self.status.config(text=text)
         finally:
             self.frame.after(REFRESH_MS, self._tick)
 
     def _status_text(self) -> str:
+        lidar = self.showing.get() == "lidar"
+        if lidar and not (self.live or {}).get("ros"):
+            return NO_ROS
         if self.live is not None:
-            v = self.live
+            v, pose = (self.live["lidar"], self.lidar_pose) if lidar else (self.live, self.pose)
             txt = ("" if self.running else "（已結束）") + v["doing"] + (("\n" if self.side else "　") + v["why"] if v["why"] else "")
-            if self.pose:
-                txt += f"\nx {self.pose[0] * 100:.0f} cm  y {self.pose[1] * 100:.0f} cm  航向 {math.degrees(self.pose[2]):+.0f}°"
+            if pose:
+                txt += f"\nx {pose[0] * 100:.0f} cm  y {pose[1] * 100:.0f} cm  航向 {math.degrees(pose[2]):+.0f}°"
             return txt
         if self.message:
             return self.message

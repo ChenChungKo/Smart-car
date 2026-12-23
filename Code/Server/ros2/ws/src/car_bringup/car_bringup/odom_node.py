@@ -30,6 +30,7 @@ from sensor_msgs.msg import BatteryState, Imu
 from tf2_ros import TransformBroadcaster
 
 from car_bringup.car_server import tool
+from car_bringup.spin import spin
 
 ramp = tool("ramp_track")             # SLOPE_DEG, LEVEL_DEG, UP_SCALE, DOWN_SCALE
 
@@ -162,7 +163,7 @@ def main() -> None:
     rclpy.init()
     node = OdomNode()
     try:
-        rclpy.spin(node)
+        spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

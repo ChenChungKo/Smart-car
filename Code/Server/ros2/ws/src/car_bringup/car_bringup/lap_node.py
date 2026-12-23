@@ -50,6 +50,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 from car_bringup.bag_recorder import BagRecorder
 from car_bringup.car_server import CAR_DIR, car_nav, tool
 from car_bringup.motion_node import NO_SONIC
+from car_bringup.spin import spin, stopping
 
 rl = tool("ramp_lap")                # puts Code/Server/tools on sys.path itself (this node's own process)
 import explore_map as em             # noqa: E402
@@ -648,8 +649,12 @@ class LapNode(Node):
         from geometry_msgs.msg import Twist
         if not rclpy.ok():                  # Ctrl+C: nothing can be sent any more; base_node stops the wheels itself
             return
-        for _ in range(3):
-            self.cmd_pub.publish(Twist())
+        try:
+            for _ in range(3):
+                self.cmd_pub.publish(Twist())
+        except RuntimeError:                # the same, a moment before ok() says so
+            if not stopping():
+                raise
 
     def feedback(self, pose=None, doing: str | None = None) -> None:
         if self.goal is None:
@@ -803,7 +808,7 @@ def main() -> None:
     executor = MultiThreadedExecutor(num_threads=4)
     executor.add_node(node)
     try:
-        executor.spin()
+        spin(node, executor)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

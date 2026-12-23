@@ -434,26 +434,31 @@ class CameraPanel:
             self.frame.after(REFRESH_MS, self._tick)
 
     def _draw_shared(self):
-        """跑車程式自己用著相機：顯示它每 0.5 秒存的雲台和前相機畫面（tools/live_view.py）。"""
+        """跑車程式自己用著相機：顯示它每 0.5 秒存的雲台和前相機畫面（tools/live_view.py；ROS 是 gui_bridge）。只開一支就只有一張。"""
         from live_view import SHARED
+        pics, names, stamps = [], [], []
         try:
             s = json.loads(SHARED.read_text(encoding="utf-8"))
-            files = [Path(s["root"]) / f"live_{n}.jpg" for n in ("gimbal", "front")]
-            stamp = files[0].stat().st_mtime_ns
-            if time.time() - s["t"] > 2.0 or stamp == self._shown:
+            if time.time() - s["t"] > 2.0:
                 return
-            pics = [cv2.imread(str(f)) for f in files]
+            for n, text in (("gimbal", "雲台相機"), ("front", "前相機")):
+                f = Path(s["root"]) / f"live_{n}.jpg"
+                if f.exists() and time.time() - f.stat().st_mtime < 5.0:
+                    stamps.append(f.stat().st_mtime_ns)
+                    pics.append(cv2.imread(str(f)))
+                    names.append(text)
         except (OSError, ValueError, KeyError):
             return
-        if any(p is None for p in pics):
+        if not pics or stamps == self._shown or any(p is None for p in pics):
             return
-        self._shown = stamp
+        self._shown = stamps
         both = np.vstack(pics) if self.h > self.w else np.hstack(pics)
         k = min(self.w / both.shape[1], self.h / both.shape[0])
         both = cv2.resize(both, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
         self._img = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(both, cv2.COLOR_BGR2RGB)))
         self.view.config(image=self._img, text="")
-        self.status.config(text=f"{self.program} 執行中：左 = 雲台相機，右 = 前相機（每 0.5 秒一張）")
+        where = "　".join(f"{side} = {n}" for side, n in zip(("上", "下") if self.h > self.w else ("左", "右"), names)) if len(names) > 1 else names[0]
+        self.status.config(text=f"{self.program} 執行中：{where}（每 0.5 秒一張）")
 
     def _draw(self):
         feed = self.feed

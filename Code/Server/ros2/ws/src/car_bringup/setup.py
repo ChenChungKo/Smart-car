@@ -38,6 +38,7 @@ setup(
             "motion_check = car_bringup.motion_check:main",
             "lidar_node = car_bringup.lidar_node:main",
             "lidar_off = car_bringup.lidar_off:main",
+            "gui_bridge = car_bringup.gui_bridge_node:main",
         ],
     },
 )

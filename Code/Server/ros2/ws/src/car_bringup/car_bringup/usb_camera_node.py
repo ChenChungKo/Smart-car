@@ -24,6 +24,7 @@ import numpy as np
 from sensor_msgs.msg import CameraInfo, Image
 
 from car_bringup.car_server import CAR_DIR, camera_hardware
+from car_bringup.spin import spin
 
 CALIB_W, CALIB_H = 640, 480                    # the size the intrinsics were calibrated at
 
@@ -114,7 +115,7 @@ def main() -> None:
     rclpy.init()
     node = UsbCameraNode()
     try:
-        rclpy.spin(node)
+        spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

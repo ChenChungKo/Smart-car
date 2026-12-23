@@ -37,6 +37,7 @@ from sensor_msgs.msg import LaserScan
 from std_srvs.srv import SetBool
 
 from car_bringup.lidar_off import motor_command
+from car_bringup.spin import spin
 
 PACKET = 58
 POINTS = 16
@@ -243,7 +244,7 @@ def main() -> None:
     rclpy.init()
     node = LidarNode()
     try:
-        rclpy.spin(node)
+        spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

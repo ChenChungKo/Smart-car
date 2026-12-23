@@ -23,6 +23,7 @@ from sensor_msgs.msg import JointState
 from std_msgs.msg import Float64
 
 from car_bringup.car_server import car_nav
+from car_bringup.spin import spin
 from servo import load_gimbal_home, load_left_90_pan, load_right_90_pan, servo_pan_for_bearing  # Code/Server/servo.py
 
 
@@ -79,7 +80,7 @@ def main() -> None:
     rclpy.init()
     node = GimbalNode()
     try:
-        rclpy.spin(node)
+        spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

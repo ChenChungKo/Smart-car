@@ -1374,7 +1374,7 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto", mode0
             return None, None
         from map_panel import KIND
         if mp.live is not None:
-            return ("跑車程式" if mp.running else None), mp.row
+            return (("ROS 2" if mp.live.get("ros") else "跑車程式") if mp.running else None), mp.row
         return KIND.get(mp.run.parent.name, "執行中"), mp.row
 
     try:

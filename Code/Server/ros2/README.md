@@ -14,6 +14,7 @@ ROS 節點直接使用 `Code/Server` 裡原本的程式（以下稱「第一代�
 | `/lap` 繞坡道 | ✅ 12/14 實車連續 2 圈（113 s、90 s） |
 | 標籤重複觀測降權、繞回路線預先規劃 | ⏳ 已寫好，還沒上車 |
 | 光達＋車身過濾＋slam_toolbox | ⏳ 桌上測過，還沒裝上車 |
+| 「車上 IMU」視窗顯示 ROS 的資料（場地地圖／光達地圖切換） | ⏳ 12/23 用錄影和不動輪子的整車啟動測過，還沒邊開車邊用 |
 | Nav2 | ⏳ 只在桌上測過，有已知問題（見〈Nav2〉） |
 
 ---
@@ -76,8 +77,8 @@ ROS 2 不是重寫，而是把第一代的程式包成節點，第一代的資�
 **兩種模式不能同時用同一個硬體**：
 - **不開 ROS**：原本的工具（建圖、繞坡道、「車上 IMU」視窗）完全照舊。
 - **開 ROS**：IMU、馬達、雲台、超音波、相機都由節點負責，這時不要再開會用到這些硬體的工具。
-- 「車上 IMU」視窗可以留著：`car.launch.py` 一啟動，它會讓出 IMU 和相機（畫面顯示「ROS 2 正在用 IMU」），並擋住「開始建圖」
-  「繞坡道 3 圈」兩個按鈕；ROS 結束後自動接回來。
+- 「車上 IMU」視窗可以留著：`car.launch.py` 一啟動，它會讓出 IMU 和相機，改顯示 ROS 的資料（見〈用「車上 IMU」視窗看〉），
+  並擋住「開始建圖」「繞坡道 3 圈」兩個按鈕；ROS 結束後自動接回來。
 - 反過來沒有保護：建圖、繞坡道工具正在跑時啟動 ROS，不會被擋。
 - 電池監控視窗兩種模式都可以開著。
 
@@ -112,7 +113,8 @@ map（場地：左下角兩面牆的內側交點）
 - **車子模型由 `car_nav.json` 產生**（`car_bringup/urdf.py`）：重新校正一個部件，ROS 就跟著改。模型描述實體構造，
   所以沒開的感測器（例如左右相機）也會出現在 TF 上。
 - **每段 TF 只能有一個發布者**：`lidar:=slam` 時 slam_toolbox 發布 `map → odom`，標籤定位和濾波器就不開，
-  `map` 原點變成車子起步的位置。
+  `map` 原點變成車子起步的位置。`lidar:=both` 時 `map → odom` 仍由濾波器發布，slam_toolbox 不發布 TF，
+  它的地圖用自己的座標 `lidar_map`（不在 TF 樹上）。
 - `tilt:=false` 時 `base_link` 固定平放在 `base_footprint` 上。
 
 ## 5. 通訊介面
@@ -137,6 +139,7 @@ map（場地：左下角兩面牆的內側交點）
 | `/set_pose` | geometry_msgs/PoseWithCovarianceStamped | tag_localizer | 濾波器跟丟時，要它從這裡重來 |
 | `/odometry/filtered` | nav_msgs/Odometry | 卡爾曼濾波器 | 融合後的位置 |
 | `/map`、`/arena_markers`、`/track` | | arena_map（slam 時 `/map` 由 slam_toolbox） | 地圖、牆和標籤、走過的軌跡 |
+| `/lidar_map`、`/pose` | nav_msgs/OccupancyGrid、geometry_msgs/PoseWithCovarianceStamped | slam_toolbox（`lidar:=both`；`/pose` 在 `slam` 時也有） | 只用光達建的地圖、車子在那張圖上的位置（原點＝起步的位置） |
 | `/lap/plan`、`/lap/trail`、`/lap/goal`、`/lap/ramp` | | lap_node | 規劃路線、走過的位置、目標、坡道（給 rviz） |
 | `/tf`、`/tf_static` | tf2_msgs/TFMessage | 見〈TF 座標樹〉 | 座標轉換 |
 
@@ -173,6 +176,7 @@ map（場地：左下角兩面牆的內側交點）
 | motion_node | 原地轉指定角度、直走／平移指定距離（action `/turn`、`/drive`，型別在 car_interfaces）；超音波太近、碰到坡道、側傾，或 IMU、超音波、里程計沒資料就停；轉向學到的滑行時間存在 `ws/state/motion_node.json`，下次開機沿用 | `/cmd_vel`、`/gimbal/pan_deg` | `/imu/data`、`/odom`、`/ultrasonic`、`/joint_states` |
 | lap_node | 繞坡道（action `/lap`）：tools/ramp_lap.py 的流程和路線規劃原封不動（存好的地圖 route_follow_debug/lap_map、body_plan 依車身外形找路、一段一段開、每段停下重新定位），開車用 `/turn`、`/drive`，位置用卡爾曼濾波器（不夠確定時照原本用牆的回音，再不行就雲台轉一圈找標籤），坡道腳用車頭相機；地圖這階段不更新；繞回去的路線在對齊、爬坡時就在背景先算好（從預計落地的位置），之後每圈沿用上一圈（或 dry run）的路線；偏離路線時先在 30 cm 內找原路線上的點接回（0.3 秒），接不回才整條重算（12/14 下坡後每次重算 10–16 秒） | `/turn`、`/drive`（action client）、`/gimbal/pan_deg`、`/lap/plan`、`/lap/trail`、`/lap/goal`、`/lap/ramp`（手動給定的坡道：黃色虛線框；dry run 時加上越過坡道的黃線；不是感知到的） | `/odometry/filtered`、`/ultrasonic`、`/camera/front/image_raw`（只在找坡道腳時）、`/battery` |
 | arena_map | arena_map.json + 建圖工具存的 map.yaml/map.pgm | `/map`、`/arena_markers`（牆、標籤、起點）、`/track` | `/odometry/filtered` |
+| gui_bridge | 給「車上 IMU」視窗：只讀 topic，寫成 `/dev/shm/car_live.json` 和 `/dev/shm/car_ros/` 裡的檔案（視窗不是 ROS 程式）；視窗關著時不寫、也不訂閱相機和 IMU。前相機直接讀 csi_bridge 的共用記憶體 | 無 | `/map`、`/lidar_map`、`/pose`、`/odom`（有光達地圖時）、`/odometry/filtered`、`/imu/*`、`/base/wheel_pwm`、`/scan`、`/camera/gimbal/image_raw`、`/lap/plan`、`/lap/goal` |
 | robot_state_publisher | 車子模型：由 car_nav.json 的安裝位置產生（car_bringup/urdf.py） | `/tf`、`/robot_description` | `/joint_states` |
 | 光達驅動 | 鐳神官方 lslidar_driver（預設）或 car_bringup/lidar_node；車上時加 laser_filters 去掉車身 | `/scan` | |
 
@@ -237,11 +241,20 @@ launch 的終端機要一直開著，按 Ctrl+C 會關掉全部節點。要叫�
 | `ekf` | `true`、`false` | `true` | 卡爾曼濾波器；`false` 時 tag_localizer 直接發布 map→odom |
 | `map` | `latest`、`<map.yaml 路徑>`、`""` | `latest` | rviz 顯示的地圖：最新一張 explore_map 的圖；`""` 只畫牆 |
 | `tilt` | `true`、`false` | `true` | 車身傾斜進 TF |
-| `lidar` | `none`、`scan`、`slam` | `none` | 光達：只出 `/scan`，或用 slam_toolbox 建圖（見〈光達〉） |
+| `gui` | `true`、`false` | `true` | 給「車上 IMU」視窗的資料（gui_bridge） |
+| `lidar` | `none`、`scan`、`slam`、`both` | `none` | 光達：只出 `/scan`；用 slam_toolbox 建圖；或標籤定位和光達建圖同時跑（見〈光達〉） |
 | `lidar_driver` | `official`、`own` | `official` | 鐳神官方驅動，或我們自己的 lidar_node |
 | `lidar_pose` | `"x,y,z,yaw_deg"` | `"0,0,0.15,0"` | 光達在 base_link 上的位置，**裝好後要量** |
 | `lidar_port` | 序列埠 | by-id 路徑 | 通常不用改 |
 | `lidar_range_min` | 公尺 | `0.03` | 比這近的點丟掉 |
+
+**用「車上 IMU」視窗看**（比 rviz 省）：`rviz:=false` 啟動，桌面圖示「車上 IMU」照常開。姿態、航向、相機、馬達指令、
+地圖和軌跡都是 ROS 的資料。地圖上面兩個按鈕只切換畫面，不會開關光達或讓車子動：
+- **場地地圖**：arena_map 的地圖、牆和標籤，位置來自濾波器（標籤）。原點＝場地左下角。
+- **光達地圖**：slam_toolbox 只用光達建的圖，不畫已知的牆和標籤，自動縮放。原點＝起步的位置。要 `lidar:=both` 或 `slam`；
+  沒有地圖時畫面上會寫原因。
+- 視窗的「停止」停不了 ROS：停車用 teleop_panel 的「停止」，結束在 launch 的終端機按 Ctrl+C。
+- CPU（12/23，車停著，整台 Pi）：ROS 不開畫面 48%、開這個視窗 56%、開 rviz 65%（rviz 是同一天稍早量的）。
 
 rviz 也可以在車子跑的時候自己開關：
 ```bash
@@ -326,12 +339,15 @@ rviz 也可以在車子跑的時候自己開關：
 ```bash
 ./run.sh ros2 launch car_bringup car.launch.py lidar:=scan lidar_pose:="x,y,z,0"     # 只出 /scan
 ./run.sh ros2 launch car_bringup car.launch.py armed:=true lidar:=slam lidar_pose:="x,y,z,0" rviz:=drive   # 建圖
+./run.sh ros2 launch car_bringup car.launch.py armed:=true lidar:=both lidar_pose:="x,y,z,0" rviz:=false   # 兩張地圖同時，用「車上 IMU」視窗切換
 ```
 - `lidar_pose`：光達中心在 base_link 上的位置（公尺；x 向前、y 向左、z 是掃描面離地高度＝光達底座高度＋0.028；
   yaw 0＝三角形朝車頭）。`lidar_range_min`：車身被掃到時調大。
 - `lidar:=slam`：slam_toolbox 用光達＋車子的里程計建圖。這時標籤定位和 arena_map 不開，map 座標的原點是車子起步的
   位置。slam_toolbox 在 Jazzy 是 lifecycle 節點，要 configure＋activate 才會收掃描（car_bringup/slam_params.py 的
   slam_nodes 會做）。
+- `lidar:=both`：標籤定位照常（`/map`、TF 都不變），slam_toolbox 在旁邊用同一趟的掃描建自己的圖（`/lidar_map`、`/pose`），
+  不發布 TF，兩邊互不影響，用來比較兩種方法。**兩者不融合**。兩張圖的原點不同，數字不能直接相減。
 - 存地圖：`./run.sh ros2 service call /slam_toolbox/save_map slam_toolbox/srv/SaveMap "{name: {data: /ws/log/lidar_map1}}"`
 - 車身過濾：laser_filters 的 LaserScanBoxFilter（box 在 base_link 上＝car_nav.json 的車身＋1.5 cm），驅動出
   `/lidar/scan_raw`，過濾後是 `/scan`。lidar.launch（光達不在車上）沒有過濾，驅動直接出 `/scan`。
@@ -396,6 +412,9 @@ rviz 也可以在車子跑的時候自己開關：
 # 三、安裝與編譯
 
 - 修改 `Dockerfile` 後要重建映像檔：`./build.sh`。
+- 節點的 main 用 `car_bringup/spin.py` 的 `spin()`，不要直接用 `rclpy.spin()`：在 launch 按 Ctrl+C，每個節點會收到兩次中斷
+  （終端機一次、launch 轉送一次），第二次會打斷收尾。12/23 用假馬達測：base_node 停輪子停到一半被打斷，輪子會一直轉
+  （24 次有 19 次）；改用 `spin()` 後 24 次都停。
 - 修改節點程式（Python）不用重新編譯；新增檔案或 launch 後，在容器裡 `cd /ws && colcon build --symlink-install`。
 - 容器裡的 OpenCV 是 pip 的 4.10（和 Pi 主機同版本；Ubuntu 的 4.6 沒有 ArucoDetector）。
 - 鐳神官方光達驅動（`ws/src/lslidar_ros2` 被 .gitignore）：
@@ -418,8 +437,8 @@ rviz 也可以在車子跑的時候自己開關：
 - imu_node 量陀螺儀偏差時會等車子靜止（啟動時雲台回中會晃車），最多等 20 秒。
 - 用相機找障礙物（第一代的 foot_cam、scene_map）還沒搬進 ROS；`/lap` 的地圖跑的時候不更新。
 - 坡道位置是手動給的。
-- 光達和標籤還不能一起定位：`lidar:=slam` 時 slam_toolbox 獨佔 map→odom。計畫：slam_toolbox 不發布 TF、把位置交給
-  濾波器，和標籤、里程計、陀螺儀一起融合；地圖用多層（光達＋相機和 IMU 判斷坡道可通行）。
+- 光達和標籤可以同時跑（`lidar:=both`），但還不能一起定位：光達的位置（`/pose`）沒有交給濾波器。計畫：和標籤、里程計、
+  陀螺儀一起融合；地圖用多層（光達＋相機和 IMU 判斷坡道可通行）。
 
 **硬體與數值**
 - 光達還沒裝上車，`lidar_pose` 是預設值；裝好量完後，建議把位置寫進 car_nav.json，讓它和其他感測器一樣由模型產生。

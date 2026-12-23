@@ -17,6 +17,7 @@ from rclpy.node import Node
 from sensor_msgs.msg import CameraInfo, Image
 
 from car_bringup.car_server import CAR_DIR  # noqa: F401  (puts Code/Server on the path)
+from car_bringup.spin import spin
 from car_bringup.usb_camera_node import fisheye_info, load_fisheye
 from csi_shm import ShmFrameReader          # Code/Server/csi_shm.py
 
@@ -72,7 +73,7 @@ def main() -> None:
     rclpy.init()
     node = CsiCameraNode()
     try:
-        rclpy.spin(node)
+        spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

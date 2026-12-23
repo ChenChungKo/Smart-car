@@ -22,6 +22,8 @@ from sensor_msgs.msg import Range
 
 import car_bringup.car_server  # noqa: F401  (puts Code/Server on the path)
 
+from car_bringup.spin import spin
+
 STALE_S = 0.5
 
 
@@ -79,7 +81,7 @@ def main() -> None:
     rclpy.init()
     node = UltrasonicNode()
     try:
-        rclpy.spin(node)
+        spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

@@ -56,6 +56,7 @@ from sensor_msgs.msg import Imu, JointState, Range
 from std_msgs.msg import Float64
 
 from car_bringup.car_server import car_nav, tool
+from car_bringup.spin import spin, stopping
 
 ramp = tool("ramp_track")           # RampTrack, SLOPE_DEG, LEVEL_DEG, LEVEL_S
 from sonic_mount import SONIC_ARM_M, SONIC_PIVOT_M  # noqa: E402  (Code/Server/sonic_mount.py: car_nav.json "sonic")
@@ -209,8 +210,12 @@ class MotionNode(Node):
     def stop(self) -> None:
         if not rclpy.ok():                  # Ctrl+C: nothing can be sent any more; base_node stops the wheels itself
             return
-        for _ in range(3):
-            self.send()
+        try:
+            for _ in range(3):
+                self.send()
+        except RuntimeError:                # the same, a moment before ok() says so
+            if not stopping():
+                raise
 
     def imu_ok(self) -> bool:
         return time.monotonic() - self.imu_t < IMU_STALE_S
@@ -376,7 +381,7 @@ def main() -> None:
     executor = MultiThreadedExecutor(num_threads=2)   # one for the move under way, one for the sensors and the action requests (4 took a third of a core standing, 12/14)
     executor.add_node(node)
     try:
-        executor.spin()
+        spin(node, executor)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

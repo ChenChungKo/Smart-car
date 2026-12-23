@@ -39,6 +39,7 @@ from sensor_msgs.msg import Imu
 from std_msgs.msg import Int32MultiArray
 
 from car_bringup.car_server import car_nav
+from car_bringup.spin import spin
 from patrol.drive import PWM_LIMIT, Wheels   # Code/Server/patrol/drive.py
 from route_motion import MotionMixin     # Code/Server/route_motion.py: the wheel patterns (forward, strafe, turn)
 
@@ -185,7 +186,7 @@ def main() -> None:
     rclpy.init()
     node = BaseNode()
     try:
-        rclpy.spin(node)
+        spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

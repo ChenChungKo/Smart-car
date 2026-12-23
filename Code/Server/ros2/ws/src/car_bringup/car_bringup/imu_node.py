@@ -35,6 +35,7 @@ from sensor_msgs.msg import Imu, MagneticField, Temperature
 from tf2_ros import TransformBroadcaster
 
 from car_bringup.car_server import car_nav
+from car_bringup.spin import spin, stopping
 from imu import G, Gy95t   # Code/Server/imu.py
 
 DEG = math.pi / 180.0
@@ -139,7 +140,11 @@ class ImuNode(Node):
     def _read(self) -> None:
         while rclpy.ok() and not self._closing:
             if self.imu.wait_new(0.5) is not None and not self._closing:
-                self._poll()
+                try:
+                    self._poll()
+                except RuntimeError:                  # Ctrl+C while it publishes
+                    if not stopping():
+                        raise
 
     def _poll(self) -> None:
         s = self.imu.latest()
@@ -210,7 +215,7 @@ def main() -> None:
     node = None
     try:
         node = ImuNode()
-        rclpy.spin(node)
+        spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

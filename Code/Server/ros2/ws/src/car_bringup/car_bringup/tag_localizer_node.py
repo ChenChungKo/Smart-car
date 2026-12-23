@@ -50,6 +50,7 @@ from tf2_ros import Buffer, TransformBroadcaster, TransformListener
 
 from car_bringup.car_server import CAR_DIR, car_nav
 from car_bringup.ekf_params import REJECT_SIGMA
+from car_bringup.spin import spin
 from aruco_localizer import ArucoLocalizer      # Code/Server/aruco_localizer.py
 
 
@@ -341,12 +342,9 @@ def main() -> None:
     rclpy.init()
     node = TagLocalizer()
     try:
-        rclpy.spin(node)
+        spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
-    except RuntimeError:                  # rclpy, Ctrl+C while it takes a message: "Unable to convert call argument"
-        if rclpy.ok():
-            raise
     finally:
         node.destroy_node()
         rclpy.try_shutdown()

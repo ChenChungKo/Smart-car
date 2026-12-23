@@ -15,6 +15,8 @@ from sensor_msgs.msg import BatteryState
 
 import car_bringup.car_server  # noqa: F401  (puts Code/Server on the path)
 
+from car_bringup.spin import spin
+
 
 class BatteryNode(Node):
     def __init__(self) -> None:
@@ -51,7 +53,7 @@ def main() -> None:
     rclpy.init()
     node = BatteryNode()
     try:
-        rclpy.spin(node)
+        spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
