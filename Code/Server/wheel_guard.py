@@ -9,8 +9,8 @@ program of the car drives through, uses this module for both:
                   base_node takes them armed or not: while ROS runs the car is ROS's.
   a guard         a small process of its own (this file with --guard, started by the first program that needs it). While the
                   wheels are marked as turning it looks LOOKS a second: the program is gone, or one that beat()s has not for
-                  SILENT_S -> it writes the stop itself, again and again until the board has taken it. It ends by itself
-                  when nobody has had the wheels for IDLE_S.
+                  SILENT_S, or its own stop did not get through to the board (stop_failed) -> it writes the stop itself, again
+                  and again until the board has taken it. It ends by itself when nobody has had the wheels for IDLE_S.
 
 STATE and the locks work between the Pi and ROS 2's container (run.sh: --ipc=host, one kernel). ros2/run.sh starts the guard on
 the Pi, so it also outlives the whole container. What nothing here can help with: the Pi itself hanging or losing power.
@@ -31,8 +31,8 @@ from pathlib import Path
 STATE = Path(os.environ.get("CAR_WHEELS_STATE", "/dev/shm/car_wheels"))
 LOG = Path("/tmp/car_wheel_guard.log")
 SIZE = 256
-BEAT, TURNING, STOPS, LOOKED = 0, 8, 16, 24      # doubles: when it last said it is alive (0: it does not), 1 = turning, how often
-NAME, NAME_BYTES = 64, 96                        # the guard has stopped them, when the guard last looked; who has the wheels
+BEAT, TURNING, STOPS, LOOKED, OWED = 0, 8, 16, 24, 32     # doubles: when it last said it is alive (0: it does not), 1 = turning, how
+NAME, NAME_BYTES = 64, 96       # often the guard has stopped them, when the guard last looked, 1 = a stop failed; who has the wheels
 OWNER, GUARD = 0, 1                              # the bytes that are locked
 SILENT_S = 0.6            # base_node beats 20 times a second; its longest gap in the recorded laps (12/14) was 0.39 s
 LOOKS = 20
@@ -132,7 +132,8 @@ def take(name: str = "") -> None:
             try:
                 stop_board()
                 s.put(TURNING, 0.0)
-            except OSError as exc:               # stays marked: stopped by this program's first stop, or when it has ended
+            except OSError as exc:               # stays marked: the guard goes on trying
+                s.put(OWED, 1.0)
                 print(f"WARNING: the last program ended while driving, and the motor board does not answer: {exc!r}", flush=True)
         s.put(BEAT, 0.0)
         s.name = name or Path(sys.argv[0]).name or "python"
@@ -158,7 +159,16 @@ def turning(on: bool) -> None:
     """True before the wheels are given a duty, False after they have been stopped (not when the stop failed)."""
     if on:
         _keep_guard()
+    _open().put(OWED, 0.0)
     _open().put(TURNING, 1.0 if on else 0.0)
+
+
+def stop_failed() -> None:
+    """The stop did not get through to the board: the guard goes on trying, whatever this program does with the error. A new duty
+    (turning(True)) or a stop that works takes it back."""
+    _open().put(OWED, 1.0)
+    if not guarded():
+        start_guard()
 
 
 def marked() -> bool:
@@ -242,23 +252,25 @@ def guard() -> None:
         there, beat_t = s.locked(OWNER), s.get(BEAT)
         if there:
             seen = now
-        silent = there and beat_t > 0.0 and now - beat_t > SILENT_S
-        if not s.get(TURNING) or (there and not silent):
+        silent, owed = there and beat_t > 0.0 and now - beat_t > SILENT_S, bool(s.get(OWED))
+        if not s.get(TURNING) or (there and not silent and not owed):
             failed = 0.0
-        elif now - tried > (1.0 if failed and now - failed > 10.0 else AGAIN_S if silent and not failed else 0.0):
+        elif now - tried > (1.0 if failed and now - failed > 10.0 else AGAIN_S if silent and not owed and not failed else 0.0):
             tried = now                          # (a board that has not answered for 10 s has no power: once a second will do)
+            why = "ended while driving" if not there else "could not stop them" if owed else f"has not answered for {now - beat_t:.1f} s"
             try:
                 stop_board()
             except OSError as exc:
                 if not failed:
                     failed = now
-                    _say(f"{s.name} {'does not answer' if there else 'ended while driving'}; the stop failed, trying on: {exc!r}")
+                    _say(f"{s.name} {why}; the stop failed, trying on: {exc!r}")
             else:
                 if failed or now - stopped > 5.0:
-                    _say(f"{s.name} {f'has not answered for {now - beat_t:.1f} s' if there else 'ended while driving'}: wheels stopped")
+                    _say(f"{s.name} {why}: wheels stopped")
                 failed, stopped = 0.0, now
-                if not s.locked(OWNER):          # nobody took them meanwhile
+                if s.get(OWED) or not s.locked(OWNER):       # not driven on, not taken by another meanwhile
                     s.put(TURNING, 0.0)
+                    s.put(OWED, 0.0)
                 s.put(STOPS, s.get(STOPS) + 1.0)
         if now - seen > IDLE_S and not s.get(TURNING):
             return

@@ -157,7 +157,7 @@ class BaseNode(Node):
         wheel_guard.beat()
         if wheel_guard.stops() != self.guard_stops:
             self.guard_stops = wheel_guard.stops()
-            self.get_logger().warning("the wheel guard stopped the wheels: this node had not answered for a while")
+            self.get_logger().warning("the wheel guard stopped the wheels: this node had not answered for a while, or its own stop had failed")
             self.sent = None                         # the board no longer has what it was sent
         fresh = self.cmd_t is not None and now - self.cmd_t < self.timeout
         vx, vy, wz = self.cmd if fresh else (0.0, 0.0, 0.0)

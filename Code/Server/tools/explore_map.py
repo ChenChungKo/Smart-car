@@ -577,6 +577,9 @@ def speed_scale(volts: float | None) -> float:
     return min(max(there + per_v * (volts - at), SPEED_LIMITS[0]), SPEED_LIMITS[1])
 
 
+NO_SONIC = "no ultrasonic: no echo for 1 s (is the battery in, S1 on?)"      # Car.slide: it cannot watch the way
+
+
 class Car:
     """Wheels and gyro, for the two moves the explorer makes: turn on the spot, drive straight."""
 
@@ -679,6 +682,8 @@ class Car:
         pitch0, risen = (float(first.rpy_deg[1]) if first is not None else 0.0), 0
         t0 = time.monotonic()
         why, turned = None, 0.0
+        if face is not None and rig.sensors.sonic_silent():
+            return 0.0, 0.0, NO_SONIC
         self.send(wheels)
         while True:
             t = time.monotonic() - t0
@@ -706,6 +711,9 @@ class Car:
                     break
             if rise_by is not None and done >= rise_by and risen < 3:
                 why = f"the nose did not rise within {rise_by * 100:.0f} cm"
+                break
+            if face is not None and rig.sensors.sonic_silent():
+                why = NO_SONIC
                 break
             began, cm = rig.sonar.latest
             if face is not None and cm is not None and began > t0 + SONIC_SETTLE_S:
@@ -976,6 +984,8 @@ def explore(opts) -> None:
                 rig.point(0.0)
                 say(f"  slid {plan['way']} {done * 100:.0f} of {plan['d'] * 100:.0f} cm" + (f"; STOPPED: {why}" if why else "")
                     + "; the pose from the tags, then a new plan")
+                if why == NO_SONIC:
+                    raise SystemExit(why)
                 slid = why is None             # stopped by the ultrasonic: something new is there, look again
                 mapper.update()
                 continue
@@ -990,6 +1000,8 @@ def explore(opts) -> None:
                 met = car.track if why and why.startswith("a slope") else None
                 timed = not car.track.sloped          # on a slope the speed is not the floor's: nothing to learn from
                 say(f"  drove {done * 100:.0f} of {plan['d'] * 100:.0f} cm" + (f"; STOPPED: {why}" if why else ""))
+                if why == NO_SONIC:
+                    raise SystemExit(why)
                 if met is not None:
                     done = met.x                      # up the slope it was slower than timed
                     back, dyaw2 = car.back_to_floor(done)

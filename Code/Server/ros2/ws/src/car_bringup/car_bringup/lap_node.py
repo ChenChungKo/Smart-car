@@ -49,7 +49,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 from car_bringup.bag_recorder import BagRecorder
 from car_bringup.car_server import CAR_DIR, car_nav, tool
-from car_bringup.motion_node import NO_SONIC
+from car_bringup.motion_node import NO_GIMBAL, NO_SONIC
 from car_bringup.spin import spin, stopping
 
 rl = tool("ramp_lap")                # puts Code/Server/tools on sys.path itself (this node's own process)
@@ -133,7 +133,7 @@ class RosCar:
         if rise_by is not None:
             goal.onto_slope, goal.rise_by_m = True, float(rise_by)
         r = self.node.call(self.node.drive_client, goal, f"{way} {d * 100:.0f} cm")
-        if r.why.startswith(NO_SONIC):               # not a thing in the way to look at again: it cannot watch any more
+        if r.why.startswith((NO_SONIC, NO_GIMBAL)):               # not a thing in the way to look at again: it cannot watch any more
             raise rl.Trouble(f"{way}: {r.why}")
         return r.moved_m, math.radians(r.turned_deg), (r.why or None)
 

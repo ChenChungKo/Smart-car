@@ -2,6 +2,8 @@ from gpiozero import DistanceSensor, PWMSoftwareFallback, DistanceSensorNoEcho
 import warnings
 import time
 
+SILENT_S = 1.0          # no echo for this long: no reading. In the laps of 12/14 the value never stood still longer than 0.21 s in a move
+
 class _EchoTimed(DistanceSensor):
     """gpiozero's sensor, remembering when the last echo came: once its queue is full, `distance` keeps answering
     the last readings for good when no echoes come any more."""
@@ -38,8 +40,10 @@ class Ultrasonic:
         Get the distance measurement from the ultrasonic sensor.
 
         Returns:
-        float: The distance measurement in centimeters, rounded to one decimal place.
+        float: The distance measurement in centimeters, rounded to one decimal place. None: echoes came, and come no more.
         """
+        if self.sensor is not None and self.sensor.echo_t and self.silent():
+            return None
         try:
             distance = self.sensor.distance * 100  # Get the distance in centimeters
             return round(float(distance), 1)  # Return the distance rounded to one decimal place
@@ -48,9 +52,13 @@ class Ultrasonic:
             return None
 
     def echo_age(self) -> float:
-        """Seconds since the last echo: get_distance() goes on with its last readings when none come any more."""
+        """Seconds since the last echo."""
         sensor = self.sensor
         return time.monotonic() - sensor.echo_t if sensor is not None else float("inf")
+
+    def silent(self) -> bool:
+        """No echo for SILENT_S (or none yet): it does not see what is ahead."""
+        return self.echo_age() > SILENT_S
 
     def close(self):
         # gpiozero 2.x DistanceSensor.close() closes the trigger pin before its

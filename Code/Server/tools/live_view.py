@@ -58,6 +58,8 @@ REASONS = (("stuck", "離東西太近，也沒有原路可退"), ("no way", "地
 
 
 def in_chinese(reason: str) -> str:
+    if "no ultrasonic" in reason:
+        return "超音波沒有資料（電池裝了嗎？S1 開了嗎？）"
     for start, text in REASONS:
         if reason.startswith(start):
             return text

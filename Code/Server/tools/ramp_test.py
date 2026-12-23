@@ -164,6 +164,9 @@ def drive(rig, car, d: float, aim: float, samples: list, back: bool = False, ove
             if over and track.over:
                 why = "over the ramp: level again on the floor"
                 break
+        if not back and rig.sensors.sonic_silent():
+            why = "no ultrasonic"
+            break
         began, cm = rig.sonar.latest
         if not back and cm is not None and began > t0 + 0.25 and cm < sonic_stop:
             why = f"ultrasonic {cm:.0f} cm"

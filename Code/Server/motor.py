@@ -82,7 +82,11 @@ class Ordinary_Car:
         except OSError:                        # the I2C bus fails now and then: a stop has to get through
             if turning:
                 raise
-            wheel_guard.stop_board()
+            try:
+                wheel_guard.stop_board()
+            except OSError:
+                wheel_guard.stop_failed()      # callers may swallow the error: the guard goes on until it is through
+                raise
         if not turning:
             wheel_guard.turning(False)
 
