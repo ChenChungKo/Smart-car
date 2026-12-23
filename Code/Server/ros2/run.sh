@@ -33,13 +33,18 @@ if [ $# -eq 1 ]; then cmd="$1"; else cmd="$(printf '%q ' "$@")"; fi
 # The car's launch: the container cannot open the CSI cameras (they need the Pi's libcamera), so tools/csi_bridge.py
 # grabs them here on the Pi into /dev/shm for the launch's csi_camera_node, and stops with it. csi:=none: not started.
 if [[ "$*" == *car.launch.py* ]]; then
+    export PYTHONDONTWRITEBYTECODE=1
+    # One program at a time has the car. (base_node also holds the lock on the wheels, so a tool started later is refused.)
+    python3 "$server/car_programs.py" || exit 1
+    # What stops the wheels if base_node is killed or hangs (wheel_guard.py): here on the Pi, it outlives the container.
+    setsid python3 "$server/wheel_guard.py" --guard < /dev/null > /dev/null 2>&1 &
     csi=front,rear
     [[ "$*" =~ csi:=([^[:space:]]*) ]] && csi="${BASH_REMATCH[1]}"
     if [ -n "$csi" ] && [ "$csi" != none ]; then
         if pgrep -f "tools/csi_bridge.py" > /dev/null; then
             echo "csi_bridge.py is already running: using it"
         else
-            PYTHONDONTWRITEBYTECODE=1 python3 "$server/tools/csi_bridge.py" --cameras "$csi" --pace-fps 4 > /tmp/car_csi_bridge.log 2>&1 &
+            python3 "$server/tools/csi_bridge.py" --cameras "$csi" --pace-fps 4 > /tmp/car_csi_bridge.log 2>&1 &
             bridge=$!
             trap 'kill $bridge 2>/dev/null; wait $bridge 2>/dev/null' EXIT
             echo "csi_bridge.py ($csi) started, log /tmp/car_csi_bridge.log"

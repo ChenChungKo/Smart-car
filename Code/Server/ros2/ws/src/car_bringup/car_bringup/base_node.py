@@ -18,6 +18,9 @@ Without fresh IMU data (0.15 s) it is open loop, as before.
 Safety:
   - nothing moves unless the node is started with armed:=true; unarmed it only publishes what it would send;
   - no /cmd_vel for `timeout_s` (0.5 s) -> stop; the node stopping -> stop;
+  - killed, crashed or hanging while the wheels turn -> a process of its own stops them (Code/Server/wheel_guard.py);
+  - the wheels are this node's alone, armed or not: while another program of the car has them it does not start (and the
+    launch ends), and while it runs the car's other programs are refused;
   - speeds are clamped to max_vx / max_vy / max_wz.
 
 Publishes /base/cmd_applied (TwistStamped: what the wheels were really given after clamping and the timeout, for odom;
@@ -40,6 +43,7 @@ from std_msgs.msg import Int32MultiArray
 
 from car_bringup.car_server import car_nav
 from car_bringup.spin import spin
+import wheel_guard                       # Code/Server/wheel_guard.py (on the path once car_server is imported)
 from patrol.drive import PWM_LIMIT, Wheels   # Code/Server/patrol/drive.py
 from route_motion import MotionMixin     # Code/Server/route_motion.py: the wheel patterns (forward, strafe, turn)
 
@@ -70,6 +74,8 @@ class BaseNode(Node):
         self.ki_pwm = float(self.declare_parameter("turn_ki_pwm", 30.0).value)    # duty per deg/s per s
         self.i_max_pwm = float(self.declare_parameter("turn_i_max_pwm", 400.0).value)
 
+        wheel_guard.take("ROS 2 (base_node)")
+        self.guard_stops = wheel_guard.stops()
         motor = None
         if self.armed:
             from motor import Ordinary_Car       # Code/Server/motor.py
@@ -148,6 +154,11 @@ class BaseNode(Node):
     def _tick(self) -> None:
         now = time.monotonic()
         dt, self.last_tick = min(now - self.last_tick, 0.2), now
+        wheel_guard.beat()
+        if wheel_guard.stops() != self.guard_stops:
+            self.guard_stops = wheel_guard.stops()
+            self.get_logger().warning("the wheel guard stopped the wheels: this node had not answered for a while")
+            self.sent = None                         # the board no longer has what it was sent
         fresh = self.cmd_t is not None and now - self.cmd_t < self.timeout
         vx, vy, wz = self.cmd if fresh else (0.0, 0.0, 0.0)
         if max(abs(v) for v in self.wheels.mix(vx, vy, wz)) < 1:
@@ -164,7 +175,7 @@ class BaseNode(Node):
                 with self.wheels.i2c:
                     self.car.drive(tuple(pwm))
                 self.wheels.pwm = pwm
-            self.sent = pwm
+            self.sent = None if not any(pwm) and wheel_guard.marked() else pwm     # a stop that failed: again
         if not self.armed:
             vx = vy = wz = 0.0                       # the wheels were given nothing: odom must not move
         applied = TwistStamped()
@@ -184,7 +195,10 @@ class BaseNode(Node):
 
 def main() -> None:
     rclpy.init()
-    node = BaseNode()
+    try:
+        node = BaseNode()
+    except wheel_guard.WheelsBusy as exc:
+        raise SystemExit(f"base_node: {exc}")
     try:
         spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):

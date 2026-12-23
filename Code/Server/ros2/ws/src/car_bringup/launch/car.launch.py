@@ -37,13 +37,13 @@ Arguments:
            cameras, the motors, the arena's map and the lidar's. Costs next to nothing while that window is closed.
   tilt     true | false   the car's roll and pitch from the IMU turn base_link on base_footprint (the car tips in rviz2,
            the cameras point as they really do); false: base_link is fixed flat on base_footprint
-While this runs, the car's own tools (mapping, ramp laps, the car IMU window in direct mode) must not open the same
-hardware.
+While this runs, the car is ROS 2's: the car's own tools (mapping, ramp laps) are refused (wheel_guard.py), and run.sh does
+not start this launch while one of them runs. The car IMU window leaves ROS the hardware by itself.
 """
 import math
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction, TimerAction
+from launch.actions import DeclareLaunchArgument, OpaqueFunction, Shutdown, TimerAction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
@@ -166,7 +166,8 @@ def generate_launch_description() -> LaunchDescription:
         Node(package="car_bringup", executable="battery_node", output="screen"),
         Node(package="car_bringup", executable="ultrasonic_node", output="screen"),
         Node(package="car_bringup", executable="gimbal_node", parameters=[{"armed": armed}], output="screen"),
-        Node(package="car_bringup", executable="base_node", parameters=[{"armed": armed}], output="screen"),
+        Node(package="car_bringup", executable="base_node", parameters=[{"armed": armed}], output="screen",
+             on_exit=Shutdown(reason="base_node has ended")),        # no wheels, or they are another program's: no car
         Node(package="car_bringup", executable="odom_node", output="screen"),
         Node(package="car_bringup", executable="motion_node", output="screen"),
         Node(package="car_bringup", executable="lap_node", output="screen"),

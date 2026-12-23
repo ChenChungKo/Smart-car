@@ -121,7 +121,9 @@ class RouteFollower(MotionMixin, LocalizationMixin, PerceptionMixin, DetourMixin
         from full_car_test import estimate_battery_percent
         from safe_surround_cruise import SafetySensors, read_battery_voltage
         from servo import Servo
+        import wheel_guard
 
+        wheel_guard.refuse()   # ROS 2 or another program has the car: say so before opening anything
         try:
             from servo import load_gimbal_home, load_left_90_pan, load_right_90_pan
 

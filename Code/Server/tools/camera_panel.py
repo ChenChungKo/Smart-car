@@ -32,6 +32,7 @@ if str(SERVER) not in sys.path:
 
 from aruco_localizer import CsiGrabber          # noqa: E402  前後 CSI（Picamera2，和定位程式相同的設定）
 from camera_devices import resolve_usb_capture_index   # noqa: E402
+from car_programs import ROS, car_program    # noqa: E402,F401  誰在用車（map_panel 等從這裡取用）
 from foot_cam import GimbalFeed                  # noqa: E402  USB 相機（640x480 YUYV，和巡邏程式相同）
 
 HARDWARE = json.loads((SERVER / "camera_hardware.json").read_text(encoding="utf-8"))
@@ -115,9 +116,6 @@ def bev_mapper(loc, car_from_camera, body):
                     int((self.y_range[1] - width / 2) / res), int((self.y_range[1] + width / 2) / res))
 
     return LiveMapper()
-# 這些程式不用相機，在跑也不必讓出相機
-NOT_CAR_PROGRAMS = {"gy95t_viewer.py", "open_car_imu.py", "battery_monitor.py", "gimbal_power_watch.py",
-                    "camera_panel.py", "map_panel.py", "live_view.py", "look_preview.py", "servo_view.py", "car_status_panel.py", "imu_live_two.py", "imu_regs.py"}
 RESUME_AFTER_S = 3.0
 
 
@@ -176,43 +174,6 @@ def usb_users(role: str) -> str:
             cmd = ""
         names.append(f"{pid} {Path(cmd.split(' ')[1]).name if cmd.count(' ') else cmd}")
     return "、".join(names)
-
-
-ROS = "ROS 2"
-# 這些 ROS 節點會用車上的硬體（IMU、馬達、雲台、超音波、相機）；只看資料的節點、rviz、單獨的光達不算
-ROS_HARDWARE_NODES = {b"imu_node", b"base_node", b"gimbal_node", b"ultrasonic_node", b"usb_camera_node", b"csi_camera_node"}
-
-
-def is_ros(args: list) -> bool:
-    """這個行程的命令列是不是車子的 ROS 節點，或正在啟動它們的 ros2 launch。節點在容器裡、用 root 跑，但主機看得到命令列。"""
-    return any(b"/car_bringup/" in a and a.rsplit(b"/", 1)[-1] in ROS_HARDWARE_NODES for a in args) or \
-        (b"launch" in args and any(a.endswith(b"car.launch.py") for a in args))
-
-
-def car_program() -> str:
-    """Code/Server 裡正在跑、可能要用相機的另一個 Python 程式（腳本名稱），或 ROS；沒有就是空字串。"""
-    me, found = os.getpid(), ""
-    for d in Path("/proc").iterdir():
-        if not d.name.isdigit() or int(d.name) == me:
-            continue
-        try:
-            args = (d / "cmdline").read_bytes().split(b"\0")
-            if not args or b"python" not in Path(args[0].decode(errors="replace")).name.encode():
-                continue
-            if is_ros(args):
-                return ROS
-            script = next((a.decode(errors="replace") for a in args[1:] if a.endswith(b".py")), "")
-            if not script:
-                continue
-            path = Path(script) if script.startswith("/") else Path(os.readlink(d / "cwd")) / script
-            path = path.resolve()
-        except (OSError, ValueError):
-            continue
-        if SERVER in path.parents and path.name not in NOT_CAR_PROGRAMS:
-            if path.name == "csi_bridge.py":       # ros2/run.sh 替 ROS 開的
-                return ROS
-            found = path.name
-    return found
 
 
 class BevSnapshot:
