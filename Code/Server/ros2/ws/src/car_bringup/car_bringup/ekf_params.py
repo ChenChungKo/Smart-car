@@ -10,6 +10,7 @@ Inputs, each with the covariance its node gives:
   poseN  /tag_pose/<camera>        x, y, yaw from the wall tags, one input per camera (gimbal, front, rear, right, left), stamped
                                    with the picture's time: smooth_lagged_data replays the filter from there, so a
                                    picture that took 0.3 s to work out still lands where the car was
+  poseN  /echo_pose                x and y from the walls' ultrasonic echoes (lap_node, standing); 1 sigma of an axis no wall gave is huge
 A tag pose more than `REJECT_SIGMA` sigmas (Mahalanobis, the filter's and the pose's covariance together) from the
 estimate is not used: a wrong tag fit does not pull the car away. If the car really is elsewhere (carried by hand, or
 the filter lost), tag_localizer sees several such poses agree with each other and resets the filter on /set_pose.
@@ -67,4 +68,9 @@ def ekf_parameters(cameras: list[str], base_frame: str = "base_footprint") -> di
         p[f"pose{i}_config"] = _config("x", "y", "yaw")
         p[f"pose{i}_queue_size"] = 5
         p[f"pose{i}_rejection_threshold"] = REJECT_SIGMA
+    n = len(cameras)
+    p[f"pose{n}"] = "/echo_pose"
+    p[f"pose{n}_config"] = _config("x", "y")
+    p[f"pose{n}_queue_size"] = 5
+    p[f"pose{n}_rejection_threshold"] = REJECT_SIGMA
     return p

@@ -17,7 +17,17 @@ LEVEL_S = 0.3        # ... for this long is level again (all four wheels on one 
 AXLE_M = 0.07        # the axles ahead of / behind the car's centre: up the wedge the pitch went 0 -> 17 deg over about 14 cm
                      # (front wheels on the wedge to rear wheels on it; not measured with a ruler)
 UP_SCALE = 25.3 / 30.0
-DOWN_SCALE = 35.8 / 30.0
+DOWN_SCALE = 35.8 / 30.0     # (these two: one 30 cm drive each, 12/07; still RampTrack's, whose speed most tools give it without the battery's scale)
+SLOPE_LOSS_MPS = 0.32        # speed lost per sine of the climb (won going down), whatever the battery and the speed. All 21 recorded drives over
+                             # the ramp (12/07..26, 7.0-8.0 V), by the way driven and the ramp's height: a few % too far (ROS laps +2.7 cm in 105,
+                             # rms 4.2; the two scales above on the battery's speed: +9.8, 10.2)
+
+
+def slope_speed(speed_mps: float, climb_deg: float) -> float:
+    """The speed (>= 0) along a slope climbed at climb_deg (< 0: going down it) by a car whose wheels are given speed_mps on the floor."""
+    if abs(climb_deg) <= LEVEL_DEG:                  # the floor itself leans, and the pitch is off by, 1-2 deg
+        return speed_mps
+    return max(speed_mps - SLOPE_LOSS_MPS * math.sin(math.radians(climb_deg)), 0.0)
 
 
 class RampTrack:

@@ -13,9 +13,8 @@ The car has no wheel encoders, so this is dead reckoning, the same as the car's 
     went diagonally instead, up to 15 cm forward or back: one diagonal pair of wheels had no grip. 12 of the 16 that
     began with that pair (LR, RF) along the seam of the floor's two boards, none of 28 others.
     Nothing here can see that: after a strafe tag_localizer has the tags place the car anew.
-  - slopes (tools/ramp_track.py, measured on the ramp's 17 deg wedges): going up a slope the car covers UP_SCALE
-    (0.84) of its floor speed, going down DOWN_SCALE (1.19); the way along the slope counts cos(pitch) on the floor and
-    sin(climb) up. The height above the floor goes in /odom's pose z (not in the TF: base_footprint stays on the floor;
+  - slopes (tools/ramp_track.py slope_speed): going up the car loses speed in proportion to the sine of the slope, going
+    down it wins as much; the way along the slope counts cos(pitch) on the floor and sin(climb) up. The height above the floor goes in /odom's pose z (not in the TF: base_footprint stays on the floor;
     imu_node lifts base_link by it). It is set back to 0 when the car stands level within 3 cm of the floor.
 Without /base/cmd_applied for CMD_STALE_S (base_node has ended, the wheels stand) it stands still.
 It drifts: drives are off by a few percent; the speed model was fitted at full drive power (car_nav.json forward_mps,
@@ -38,7 +37,7 @@ from tf2_ros import TransformBroadcaster
 from car_bringup.car_server import tool
 from car_bringup.spin import spin
 
-ramp = tool("ramp_track")             # SLOPE_DEG, LEVEL_DEG, UP_SCALE, DOWN_SCALE
+ramp = tool("ramp_track")             # LEVEL_DEG, slope_speed
 
 # tools/explore_map.py: SPEED_AT_V, SPEED_LIMITS and speed_scale() (kept equal; that tool's imports are too heavy here).
 SPEED_AT_V = (7.4, 1.148, 0.145)      # V, scale there, more per V
@@ -127,8 +126,8 @@ class OdomNode(Node):
         self.loss_left -= take
         fwd -= math.copysign(take, fwd)
         climb = -math.degrees(self.pitch) * (1.0 if fwd >= 0 else -1.0)    # > 0: this way goes uphill
-        if imu_ok and abs(climb) > ramp.SLOPE_DEG:
-            fwd *= ramp.UP_SCALE if climb > 0 else ramp.DOWN_SCALE
+        if imu_ok and dt > 0 and fwd != 0.0:
+            fwd = math.copysign(ramp.slope_speed(abs(fwd) / dt, climb) * dt, fwd)
         self.z = max(self.z + abs(fwd) * math.sin(math.radians(climb)), 0.0)
         if abs(math.degrees(self.pitch)) < ramp.LEVEL_DEG and self.z < 0.03:
             self.z = 0.0

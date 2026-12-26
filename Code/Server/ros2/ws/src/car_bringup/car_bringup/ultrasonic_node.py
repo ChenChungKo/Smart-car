@@ -7,7 +7,8 @@ Out of range -> +inf (REP 117).
 gpiozero's distance waits until it has echoes; with the car board unpowered (S1 off, or a bench supply straight into
 the Pi) none ever come and it waits for good; when they stop coming later on, it repeats its last readings. So the
 reading runs on its own thread, and only readings with an echo in the last STALE_S are published; while there are
-none the node says so once and /ultrasonic is silent (motion_node then stops a drive that watches it).
+none the node says so once and /ultrasonic is silent (motion_node then stops a drive that watches it). Stamped with the time of
+the echo, not of sending: motion_node goes by it to leave out what came from where the gimbal looked before.
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ import threading
 import time
 
 import rclpy
+from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from sensor_msgs.msg import Range
@@ -51,7 +53,8 @@ class UltrasonicNode(Node):
 
     def _tick(self) -> None:
         cm, t = self.reading
-        if time.monotonic() - t > STALE_S:
+        age = time.monotonic() - t
+        if age > STALE_S:
             if not self.silent_said and time.monotonic() - self.started > 3.0:
                 self.get_logger().warn("no echoes: is the car board powered (battery in, S1 on)?")
                 self.silent_said = True
@@ -60,7 +63,7 @@ class UltrasonicNode(Node):
             self.get_logger().info("echoes again")
             self.silent_said = False
         msg = Range()
-        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.stamp = (self.get_clock().now() - Duration(seconds=max(age, 0.0))).to_msg()
         msg.header.frame_id = self.frame
         msg.radiation_type = Range.ULTRASOUND
         msg.field_of_view = math.radians(15.0)

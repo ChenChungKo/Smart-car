@@ -9,8 +9,10 @@ Arguments:
   cameras  none | gimbal | left | right, comma separated (default gimbal). Never all three USB cameras at once.
            gimbal,right: the car is also located with the right camera (a wall's tag beside it, without turning the
            gimbal). The left one only gives pictures: some came torn (11/23), the cause is still looked for.
-  sides    false | true   the right and the left camera in turns, a picture of each whenever the car has stopped, to
-           locate it (side_cameras_node.py): five cameras, never more than two of the USB ones at once
+  sides    false | true | choose   five cameras to locate the car, never more than two of the USB ones at once
+           (side_cameras_node.py). true: the right and the left one in turns, a picture of each whenever the car has
+           stopped. choose: camera_schedule.py decides whether one of them is needed and which, and where /lap turns the
+           gimbal to look
   csi      none | front | rear, comma separated (default front,rear): the CSI cameras, through tools/csi_bridge.py on
            the Pi (ros2/run.sh starts it). The car's tools use the gimbal camera with both CSI cameras, never the side
            USB cameras with them.
@@ -83,34 +85,42 @@ def _names(context, argument):
     return [r.strip() for r in LaunchConfiguration(argument).perform(context).split(",") if r.strip() and r.strip() != "none"]
 
 
+def _sides(context):
+    sides = LaunchConfiguration("sides").perform(context)
+    if sides not in ("false", "true", "choose"):
+        raise RuntimeError(f"sides:={sides}: use false, true or choose")
+    return sides
+
+
 def _tag_cameras(context):
     """The cameras the car is located with, in this launch (none: it is not)."""
     if LaunchConfiguration("lidar").perform(context) == "slam" or LaunchConfiguration("localize").perform(context) != "true":
         return []
     on = [r for r in ("gimbal", "front", "rear", "right") if r in _names(context, "cameras") + _names(context, "csi")]
-    return on + (["right", "left"] if LaunchConfiguration("sides").perform(context) == "true" else [])
+    return on + (["right", "left"] if _sides(context) != "false" else [])
 
 
 def _cameras(context):
     roles, csi = _names(context, "cameras"), _names(context, "csi")
     if len(roles) > 2:
         raise RuntimeError("at most two USB cameras at once (the gimbal camera plus one): the USB bus drops")
-    sides = LaunchConfiguration("sides").perform(context) == "true"
-    if sides and set(roles) - {"gimbal"}:
-        raise RuntimeError("sides:=true switches the left and right cameras itself: leave them out of cameras:=")
+    sides, tags = _sides(context), _tag_cameras(context)
+    if sides != "false" and set(roles) - {"gimbal"}:
+        raise RuntimeError(f"sides:={sides} switches the left and right cameras itself: leave them out of cameras:=")
     # a side camera: fewer pictures (its tags are looked at 2 a second), and after the others: four cameras started at
     # once pulled the battery's 5 V down (11/23)
     usb = [Node(package="car_bringup", executable="usb_camera_node", name=f"{role}_camera",
                 parameters=[{"role": role, "fps": 10.0 if role == "gimbal" else 5.0}], output="screen") for role in roles]
     nodes = usb[:1] + [TimerAction(period=SECOND_USB_S, actions=[node]) for node in usb[1:]]
-    if sides:
+    if sides != "false" and tags:                    # not located by the tags: nobody wants their pictures
+        running = [r for r in tags if r not in ("right", "left")]
         nodes.append(TimerAction(period=SECOND_USB_S, actions=[
-            Node(package="car_bringup", executable="side_cameras", output="screen")]))
+            Node(package="car_bringup", executable="side_cameras", output="screen", parameters=[
+                {"choose": sides == "choose", "running": running or [""]}])]))        # (launch cannot pass an empty list)
     nodes += [Node(package="car_bringup", executable="csi_camera_node", name=f"{role}_camera",
                    parameters=[{"role": role}], output="screen") for role in csi]
     if LaunchConfiguration("lidar").perform(context) == "slam":
         print("lidar:=slam: tag localization left out (slam_toolbox owns map -> odom)")
-    tags = _tag_cameras(context)
     if tags:
         ekf = LaunchConfiguration("ekf").perform(context) == "true"
         nodes.append(Node(package="car_bringup", executable="tag_localizer", output="screen",
@@ -188,7 +198,8 @@ def generate_launch_description() -> LaunchDescription:
              on_exit=Shutdown(reason="base_node has ended")),        # no wheels, or they are another program's: no car
         Node(package="car_bringup", executable="odom_node", output="screen"),
         Node(package="car_bringup", executable="motion_node", output="screen"),
-        Node(package="car_bringup", executable="lap_node", output="screen"),
+        OpaqueFunction(function=lambda context: [Node(package="car_bringup", executable="lap_node", output="screen",
+                                                      parameters=[{"choose_cameras": _sides(context) == "choose"}])]),
         OpaqueFunction(function=_cameras),
         OpaqueFunction(function=_lidar),
         OpaqueFunction(function=_arena_map),
