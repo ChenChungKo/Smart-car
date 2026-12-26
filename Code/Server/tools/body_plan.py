@@ -29,6 +29,9 @@ WAY = {"forward": 0.0, "back": 180.0, "left": 90.0, "right": -90.0}       # deg 
 GREED = 1.7               # the search goes for the goal this much: up to that much dearer than the cheapest way, far quicker
 LEG_S = 5.0               # another leg: stopping, the gimbal to the other side, where it is, the way again (no 2 cm legs for nothing)
 TURN_LEG_S = 2.5
+SLIP_S = 7.0              # ... and a leg sideways: about one in three went off diagonally (12/26, 16 of 44), some 20 s to look round, plan and
+                          # drive again. So more than ~12 cm sideways is turned and driven where there is room to turn
+SIDE_LEG_S = {"left": LEG_S + SLIP_S, "right": LEG_S + SLIP_S}
 TIGHT = 0.5               # a step with room r costs 1 + TIGHT (CLEAR_M / r)^2
 GOAL_M, GOAL_DEG = 0.015, 3.0
 MAX_NODES = 250000
@@ -161,7 +164,7 @@ class BodyPlanner:
                 r = self.at(nx, ny, nyaw)
                 if r < need(nx, ny) - 1e-6 or r <= 0.0:
                     continue
-                cc = c + sec * (1.0 + TIGHT * (CLEAR_M / r) ** 2) + (0.0 if k == kind else TURN_LEG_S if k == "turn" else LEG_S)
+                cc = c + sec * (1.0 + TIGHT * (CLEAR_M / r) ** 2) + (0.0 if k == kind else TURN_LEG_S if k == "turn" else SIDE_LEG_S.get(k, LEG_S))
                 q = key(nx, ny, nyaw, k)
                 if cc < best.get(q, math.inf) - 1e-9:
                     best[q] = cc
@@ -226,7 +229,7 @@ class BodyPlanner:
                     least = min(least, r)
                 x, y = x + d * math.cos(a), y + d * math.sin(a)
                 legs.append((kind, d))
-                seconds += d * S_PER_M[kind] + LEG_S
+                seconds += d * S_PER_M[kind] + SIDE_LEG_S.get(kind, LEG_S)
             poses.append((x, y, yaw))
             rooms.append(least)
             rest.append((kind, (bx, by, byaw)))

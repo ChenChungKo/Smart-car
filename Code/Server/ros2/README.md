@@ -139,6 +139,8 @@ map（場地：左下角兩面牆的內側交點）
 | `/odom` | nav_msgs/Odometry | odom_node | 推算的位置和速度 |
 | `/tag_pose`、`/tag_pose/<相機>` | geometry_msgs/PoseWithCovarianceStamped | tag_localizer | 標籤算出的位置（場地座標，附誤差） |
 | `/set_pose` | geometry_msgs/PoseWithCovarianceStamped | tag_localizer | 濾波器跟丟時，要它從這裡重來 |
+| `/pose_measured` | geometry_msgs/PoseWithCovarianceStamped | lap_node | 用牆的回波量到的位置，濾波器從這裡重來 |
+| `/pose_unconfirmed` | std_msgs/Bool | tag_localizer | 平移後，標籤還沒確認車子停在哪裡 |
 | `/odometry/filtered` | nav_msgs/Odometry | 卡爾曼濾波器 | 融合後的位置 |
 | `/map`、`/arena_markers`、`/track` | | arena_map（slam 時 `/map` 由 slam_toolbox） | 地圖、牆和標籤、走過的軌跡 |
 | `/lidar_map`、`/pose` | nav_msgs/OccupancyGrid、geometry_msgs/PoseWithCovarianceStamped | slam_toolbox（`lidar:=both`；`/pose` 在 `slam` 時也有） | 只用光達建的地圖、車子在那張圖上的位置（原點＝起步的位置） |
@@ -167,7 +169,7 @@ map（場地：左下角兩面牆的內側交點）
 |---|---|---|---|
 | imu_node | GY-95T / imu.py | `/imu/data`、`/imu/mag`、`/imu/temperature`、`/imu/module_rpy`（模組自己算的角度，弧度）；TF base_footprint→base_link（車身的 roll、pitch，扣掉開機時的水平；`tilt:=false` 關掉）。啟動時沒接 IMU 會一直等，接上就繼續 | |
 | base_node | 4 個馬達 / motor.py + patrol/drive.py 的 Wheels；轉速用陀螺儀回授 | `/base/cmd_applied`、`/base/wheel_pwm` | `/cmd_vel`、`/imu/data` |
-| odom_node | （計算）指令 × 電池對應車速 − 起步損失 1.2 cm + IMU 航向 | `/odom`、TF odom→base_footprint | `/base/cmd_applied`、`/imu/data`、`/battery` |
+| odom_node | （計算）指令 × 電池對應車速 − 起步損失 1.2 cm + IMU 航向；平移不乘電池倍率、起步損失 0.5 cm | `/odom`、TF odom→base_footprint | `/base/cmd_applied`、`/imu/data`、`/battery` |
 | gimbal_node | 雲台伺服 / servo.py | `/joint_states`（雲台相機實際轉角＝指令 × gimbal_tags 左右比例；超音波轉角＝指令） | `/gimbal/pan_deg`（+ 左）、`/gimbal/tilt_deg`（+ 上） |
 | ultrasonic_node | 超音波 / ultrasonic.py；0.5 秒沒有回音（例如電路板沒電）就不發布 | `/ultrasonic` | |
 | battery_node | 電池電壓 / adc.py；沒有電池時 `present` 是 false、電壓可能是 NaN，要先看 `present` | `/battery` | |
@@ -187,6 +189,7 @@ map（場地：左下角兩面牆的內側交點）
 - 照片晚到也會插回拍照的時間點（保留 2 秒歷史）；
 - 和目前估計差超過 5 個標準差的標籤定位不採用；
 - 連續 3 張這樣的定位彼此一致（例如車被手搬走），tag_localizer 會用 `/set_pose` 讓濾波器從那裡重新開始；
+- 平移時若一對對角輪正好壓在地板接縫上，常會斜滑（12/26 實車 16 次有 12 次，前後最多偏 15 cm；其他位置 28 次 0 次），里程計看不出來：平移後車子一停，等兩個畫面（兩支相機，或雲台的兩個角度）的定位一致（只有一個畫面看得到近的標籤時，要連續兩張一致、車頭方向也和陀螺儀相符），就和濾波器的位置依誤差加權，從那裡重新開始；在那之前 `/pose_unconfirmed`（std_msgs/Bool）是 true，繞圈會等它；標籤看不到時，繞圈用超音波量側面的牆：橫向走足了就是沒斜滑，把量到的位置用 `/pose_measured` 告訴 tag_localizer；
 - `ekf:=false` 改回 tag_localizer 直接套用每張誤差 ≤ 6 cm 的定位。
 - 12/10 實車：車停場地中央，雲台 7 個角度的 `/tag_pose` 和主機原本程式差 0–1.5 cm；角度之間差 6–10 cm（誤差模型 1 sigma 約 5 cm）。
 

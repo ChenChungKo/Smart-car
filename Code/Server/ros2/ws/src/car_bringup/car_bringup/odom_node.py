@@ -7,6 +7,12 @@ The car has no wheel encoders, so this is dead reckoning, the same as the car's 
     (tools/explore_map.py speed_scale, from /battery).
   - start loss: every start forward or back (from standing, or turning the other way) the first `start_loss_m`
     (1.2 cm, tools/explore_map.py START_LOSS_M) is not driven: the wheels take that long to get going.
+  - sideways: car_nav.json strafe_mps whatever the battery, less `side_loss_m` (0.5 cm) at every start. By the right wall's echo
+    before and after, 14 strafes of 1-19 cm in the laps of 12/14 and 12/26 (7.0-7.6 V) went 0.4 cm less than speed x time
+    (sd 0.8); times the battery's scale it said up to 4 cm too much. Across the floor's seam 2-3 cm less (12/26, tags). Some
+    went diagonally instead, up to 15 cm forward or back: one diagonal pair of wheels had no grip. 12 of the 16 that
+    began with that pair (LR, RF) along the seam of the floor's two boards, none of 28 others.
+    Nothing here can see that: after a strafe tag_localizer has the tags place the car anew.
   - slopes (tools/ramp_track.py, measured on the ramp's 17 deg wedges): going up a slope the car covers UP_SCALE
     (0.84) of its floor speed, going down DOWN_SCALE (1.19); the way along the slope counts cos(pitch) on the floor and
     sin(climb) up. The height above the floor goes in /odom's pose z (not in the TF: base_footprint stays on the floor;
@@ -38,6 +44,7 @@ ramp = tool("ramp_track")             # SLOPE_DEG, LEVEL_DEG, UP_SCALE, DOWN_SCA
 SPEED_AT_V = (7.4, 1.148, 0.145)      # V, scale there, more per V
 SPEED_LIMITS = (0.95, 1.25)
 START_LOSS_M = 0.012
+SIDE_LOSS_M = 0.005
 CMD_STALE_S = 0.5
 
 
@@ -61,8 +68,9 @@ class OdomNode(Node):
         self.x = self.y = self.yaw = 0.0
         self.dist = 0.0                               # metres driven, for the covariance
         self.start_loss = float(self.declare_parameter("start_loss_m", START_LOSS_M).value)
-        self.loss_left = 0.0                          # of this start's loss, still to take off
-        self.way = 0                                  # -1 back, 0 standing, +1 forward
+        self.side_loss = float(self.declare_parameter("side_loss_m", SIDE_LOSS_M).value)
+        self.loss_left = self.side_left = 0.0         # of this start's loss, still to take off
+        self.way = self.side_way = 0                  # -1 back / right, 0 standing, +1 forward / left
         self.imu_yaw0 = None
         self.imu_yaw = None
         self.imu_t = None
@@ -125,7 +133,14 @@ class OdomNode(Node):
         if abs(math.degrees(self.pitch)) < ramp.LEVEL_DEG and self.z < 0.03:
             self.z = 0.0
         fwd *= math.cos(self.pitch)                   # on the floor
-        side = vy * k * dt
+        side_way = 0 if abs(vy) < 1e-4 else (1 if vy > 0 else -1)
+        if side_way != 0 and side_way != self.side_way:
+            self.side_left = self.side_loss
+        self.side_way = side_way
+        side = vy * dt                                # (not the battery's scale: see above)
+        take = min(abs(side), self.side_left)
+        self.side_left -= take
+        side -= math.copysign(take, side)
         c, s = math.cos(self.yaw), math.sin(self.yaw)
         self.x += fwd * c - side * s
         self.y += fwd * s + side * c
@@ -146,7 +161,7 @@ class OdomNode(Node):
         odom.twist.twist.linear.x = fwd / dt if dt > 0 else 0.0     # on the floor (the filter works in the plane)
         odom.twist.twist.linear.y = side / dt if dt > 0 else 0.0
         odom.twist.twist.angular.z = self.imu_gz if imu_ok else wz
-        for i, v in ((0, vx * k), (7, vy * k)):
+        for i, v in ((0, vx * k), (7, vy)):
             sv = 0.001 if (vx, vy, wz) == (0.0, 0.0, 0.0) else 0.005 + 0.05 * abs(v)
             odom.twist.covariance[i] = sv * sv
         odom.twist.covariance[35] = math.radians(0.5 if imu_ok else 10.0) ** 2

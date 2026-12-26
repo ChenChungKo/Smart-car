@@ -18,7 +18,7 @@ the floor part on a slope); the heading held by the gyro at the start's + aim_de
 HOLD_MAX_DPS). It stops
 early, as explore_map's Car.slide does, when
   - the ultrasonic (turned the way the car goes: pan 0 / +90 / -90; not backing) has an echo nearer to the body than
-    the way still to go + sonic_gap_m;
+    the way still to go + sonic_gap_m. The first look is taken standing: with too little room it does not set off;
   - it is asked to watch (sonic_gap_m >= 0) and /ultrasonic has been silent for SONIC_STALE_S (NO_SONIC): it does not
     set off then either. In the laps recorded on 12/14 the longest silence was 0.70 s;
   - asked to watch, it does not set off either until gimbal_node says (/joint_states) that the ultrasonic faces the way
@@ -80,9 +80,8 @@ NO_GIMBAL = "no gimbal"              # ... because the ultrasonic does not face 
 PAN_OFF_DEG = 2.0
 PAN_STALE_S = 1.0                    # /joint_states comes 10 times a second; its longest silence in the 12/14 laps was 0.45 s
 PAN_WAIT_S = 2.0
+SONIC_PAN_S = 0.6                   # echoes count from this long after the gimbal was told to turn (it is there, and so is their median)
 # tools/explore_map.py and route_common.py (kept equal; their imports are too heavy here)
-SONIC_SETTLE_S = 0.25               # echoes begun this long after the move started (the gimbal faces the way by then)
-SONIC_PAN_S = 0.6                   # ... after the gimbal had to turn to face the way
 SLOPE_STOP_S = 0.1
 RISE_DEG = 2.0
 ROLL_STOP_DEG = 6.0
@@ -114,6 +113,7 @@ class MotionNode(Node):
         self.busy = False
         self.pan = None                     # deg: the ultrasonic's commanded pan (/joint_states sonic_pan_joint)
         self.pan_t = 0.0                    # time.monotonic() of it
+        self.pan_turned = 0.0               # s (ROS time) it last changed
 
         self.yaw = None                     # deg, unwrapped
         self.raw_yaw = None
@@ -191,6 +191,8 @@ class MotionNode(Node):
     def _on_joints(self, m: JointState) -> None:
         for name, pos in zip(m.name, m.position):
             if name == "sonic_pan_joint":
+                if self.pan is None or abs(self.pan - math.degrees(pos)) > PAN_OFF_DEG:
+                    self.pan_turned = self._now()
                 self.pan, self.pan_t = math.degrees(pos), time.monotonic()
 
     def _faces(self, pan: float) -> bool:
@@ -302,12 +304,10 @@ class MotionNode(Node):
         driving = g.way in ("forward", "back")
         sign = -1.0 if g.way == "back" else 1.0
         watch = g.sonic_gap_m >= 0.0 and pan is not None
-        settle = SONIC_SETTLE_S
+        asked_t = self._now()
         if watch and not self._faces(pan):
             asked = time.monotonic()
-            self.pan_pub.publish(Float64(data=pan))
-            settle = SONIC_PAN_S
-            time.sleep(SONIC_PAN_S)                     # the ultrasonic must face the way before the car goes
+            self.pan_pub.publish(Float64(data=pan))     # the ultrasonic must face the way before the car goes
             while not self._faces(pan) and time.monotonic() - asked < PAN_WAIT_S:
                 time.sleep(TICK_S)
             if not self._faces(pan):
@@ -315,6 +315,16 @@ class MotionNode(Node):
                 result.why = f"{NO_GIMBAL}: the ultrasonic does not face the way ({g.way}); is gimbal_node running?"
                 self.get_logger().warn(result.why)
                 return result
+        # an echo from standing here, facing the way, before the wheels turn: with too little room it does not set off
+        # (12/26: they were left out for the first 0.25-0.6 s of the drive, 5-12 cm)
+        counts_from = max(asked_t, self.pan_turned + SONIC_PAN_S)
+        asked = time.monotonic()
+        while watch and (self.sonic is None or self.sonic[1] <= counts_from) and time.monotonic() - asked < SONIC_PAN_S + SONIC_STALE_S:
+            if goal.is_cancel_requested:
+                goal.canceled()
+                result.why = "cancelled"
+                return result
+            time.sleep(0.01)
         start_yaw, dist0 = self.yaw, self.dist
         heading = start_yaw + g.aim_deg
         up0 = -self.pitch                               # ramp_track's pitch: + = nose up
@@ -323,7 +333,6 @@ class MotionNode(Node):
         track = ramp.RampTrack(speed, sign)
         risen, level_since, last_n = 0, None, -1
         t0 = time.monotonic()
-        stamp0 = self._now()
         limit = 2.0 * (g.distance_m + 0.05) / speed + 2.0
         why, done = "", 0.0
         while True:
@@ -373,7 +382,7 @@ class MotionNode(Node):
                 break
             if watch:
                 rng, began = self.sonic
-                if began > stamp0 + settle and math.isfinite(rng):
+                if began > counts_from and math.isfinite(rng):
                     gap = rng - self.face[g.way]
                     left = 0.0 if g.until_level else g.distance_m - done
                     if gap < left + g.sonic_gap_m:

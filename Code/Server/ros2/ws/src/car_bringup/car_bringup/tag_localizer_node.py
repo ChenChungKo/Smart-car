@@ -30,28 +30,40 @@ With the Kalman filter (publish_tf false, ekf_params.py): the filter weighs /tag
 more than `reset_sigma` sigmas from its estimate. When `reset_count` such poses in a row agree with each other (each
 one's map -> odom puts the car within 3 sigmas of the latest), the car is not where the filter thinks (carried by
 hand, or lost): the latest pose goes to /set_pose and the filter starts again from it.
+
+After a strafe the odometry is not believed (odom_node: some go off diagonally, up to 15 cm): as soon as the car stands and
+two views (two cameras, or the gimbal's at two pans) agree where, or, where a single view sees tags at all, two pictures of it
+(1 sigma within SOLO_M, heading as the gyro has it: a tag seen the wrong way round has it far off), the filter starts again from them and its own pose, each weighed
+by its sigma, the filter's with `strafe_sigma_m` added. Until then /pose_unconfirmed (std_msgs/Bool, latched) is true: the
+filter's sigma does not know of the doubt (lap_node waits for it). A place measured otherwise (/pose_measured: lap_node, by the
+walls' echoes) ends the doubt too: the filter starts again from it.
 """
 from __future__ import annotations
 
 import json
 import math
+from itertools import combinations
 
 import numpy as np
 import rclpy
-from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
+from geometry_msgs.msg import Pose, PoseWithCovarianceStamped, TransformStamped
 from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Image, Imu, JointState
+from std_msgs.msg import Bool
 from tf2_ros import Buffer, TransformBroadcaster, TransformListener
 
 from car_bringup.car_server import CAR_DIR, car_nav
 from car_bringup.ekf_params import REJECT_SIGMA
 from car_bringup.spin import spin
 from aruco_localizer import ArucoLocalizer      # Code/Server/aruco_localizer.py
+
+
+SOLO_M = 0.035
 
 
 def look_sigmas(nearest_m: float) -> tuple[float, float]:
@@ -66,6 +78,19 @@ def tag_sigmas(tag_count: int, nearest_m: float) -> tuple[float, float]:
     sigma_xy = 0.03 if tag_count >= 2 and nearest_m <= 0.85 else (0.12 if far else 0.05)
     sigma_yaw = math.radians(4.0 if tag_count >= 2 else 12.0)
     return 0.5 * sigma_xy, 0.5 * sigma_yaw
+
+
+def weighed(poses: list) -> tuple | None:
+    """[(map_T_base 3x3, sigma m, sigma rad)] -> (x, y, yaw, variance m2, variance rad2), each pose weighed by its sigmas;
+    None if one is more than 3 of its sigmas from that."""
+    ws, wa = [1.0 / s ** 2 for _m, s, _a in poses], [1.0 / a ** 2 for _m, _s, a in poses]
+    yaws = [math.atan2(m[1, 0], m[0, 0]) for m, _s, _a in poses]
+    x, y = (sum(w * m[i, 2] for w, (m, _s, _a) in zip(ws, poses)) / sum(ws) for i in (0, 1))
+    yaw = yaws[0] + sum(w * math.remainder(q - yaws[0], 2 * math.pi) for w, q in zip(wa, yaws)) / sum(wa)
+    for (m, s, a), q in zip(poses, yaws):
+        if math.hypot(m[0, 2] - x, m[1, 2] - y) > 3.0 * s or abs(math.remainder(q - yaw, 2 * math.pi)) > 3.0 * a:
+            return None
+    return x, y, yaw, 1.0 / sum(ws), 1.0 / sum(wa)
 
 
 def matrix(t) -> np.ndarray:
@@ -136,10 +161,17 @@ class TagLocalizer(Node):
         self.got: dict = {}              # pictures received per camera (last 30 s), whether looked at or not
         self.filter_var = (0.0, 0.0, 0.0)  # x, y, yaw variance of the Kalman filter's estimate
         self.strays: list = []           # (map_T_odom 3x3, sigma m, sigma rad) of poses the filter would not take
+        self.strafe_sigma = float(self.declare_parameter("strafe_sigma_m", 0.08).value)     # 12/26: 0-18 cm off, 16 of 44 over 8
+        self.strafed_at = None           # s (ROS time) the car last went sideways, until the tags have placed it after that
+        self.drove_at = -1e9             # s (ROS time) it was last told to drive (moved_at: also when the gimbal's turning shakes it)
+        self.stood: dict = {}            # view (camera, the gimbal's pan) -> (map_T_odom 3x3, sigma m, sigma rad), since then
         self.checks: list = []           # tag poses waiting for TF (map and odom) to reach their picture's time
         self.resets = 0
         if not self.publish_tf:
             self.pub_reset = self.create_publisher(PoseWithCovarianceStamped, "set_pose", 1)
+            self.pub_doubt = self.create_publisher(Bool, "pose_unconfirmed", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+            self.pub_doubt.publish(Bool(data=False))
+            self.create_subscription(PoseWithCovarianceStamped, "pose_measured", self._on_measured, 2)
             self.create_subscription(Odometry, "odometry/filtered", self._on_filtered, 5)
         self.create_subscription(JointState, "joint_states", self._on_joints, 10)
         self.create_subscription(Imu, "imu/data", self._on_imu, 20)
@@ -168,6 +200,13 @@ class TagLocalizer(Node):
         v = m.twist.twist
         if abs(v.linear.x) > 1e-3 or abs(v.linear.y) > 1e-3 or abs(v.angular.z) > 0.01:
             self.moved_at = Time.from_msg(m.header.stamp).nanoseconds * 1e-9
+        if abs(v.linear.x) > 1e-3 or abs(v.linear.y) > 1e-3:
+            self.drove_at = self.moved_at
+            self.stood.clear()
+            if abs(v.linear.y) > 1e-3 and not self.publish_tf:
+                if self.strafed_at is None:
+                    self.pub_doubt.publish(Bool(data=True))
+                self.strafed_at = self.moved_at
 
     def _repeats(self, role: str, ts: float, tags: frozenset) -> int:
         """How many poses (this one included) `role` has given of the same view: the car and the gimbal not moved,
@@ -236,7 +275,7 @@ class TagLocalizer(Node):
             self.pending = (t, planar(joint.x, joint.y, joint.yaw))
             self._snap()
         if not self.publish_tf:
-            self.checks.append((out, t, planar(joint.x, joint.y, joint.yaw), sxy, syaw))
+            self.checks.append((role, out, t, planar(joint.x, joint.y, joint.yaw), sxy, syaw))
             self._run_checks()
 
     def _on_filtered(self, msg: Odometry) -> None:
@@ -254,7 +293,7 @@ class TagLocalizer(Node):
         """Check the waiting tag poses, in order, once TF has both the filter's and odom's pose at their time (the
         picture is often newer than the latest TF, 30 a second); dropped after 1 s (no filter running yet)."""
         while self.checks:
-            pose, t, map_T_base, sxy, syaw = self.checks[0]
+            role, pose, t, map_T_base, sxy, syaw = self.checks[0]
             if not (self.tf_buffer.can_transform(self.map_frame, self.base, t)
                     and self.tf_buffer.can_transform(self.odom_frame, self.base, t)):
                 if (self.get_clock().now() - t).nanoseconds < 1e9:
@@ -262,14 +301,18 @@ class TagLocalizer(Node):
                 self.checks.pop(0)
                 continue
             self.checks.pop(0)
-            self._check(pose, t, map_T_base, sxy, syaw)
+            self._check(role, pose, t, map_T_base, sxy, syaw)
 
-    def _check(self, pose: PoseWithCovarianceStamped, t: Time, map_T_base: np.ndarray, sxy: float, syaw: float) -> None:
+    def _check(self, role: str, pose: PoseWithCovarianceStamped, t: Time, map_T_base: np.ndarray, sxy: float, syaw: float) -> None:
         """Reset the Kalman filter when `reset_count` tag poses in a row agree with each other but not with it."""
         est = self._planar_at(self.map_frame, t)          # the filter's estimate at the picture's time
         odom_T_base = self._planar_at(self.odom_frame, t)
         if est is None or odom_T_base is None:
             return
+        if self.strafed_at is not None:
+            view = role if role != "gimbal" else f"gimbal {math.degrees(self.joints.get('gimbal_pan_joint', 0.0)):.0f}"
+            if self._after_strafe(view, pose, t, map_T_base, sxy, syaw, est, odom_T_base):
+                return
         d = np.linalg.inv(est) @ map_T_base
         vx, vy, vyaw = self.filter_var
         m2 = (d[0, 2] ** 2 / (sxy * sxy + vx) + d[1, 2] ** 2 / (sxy * sxy + vy)
@@ -285,19 +328,65 @@ class TagLocalizer(Node):
             if (math.hypot(d[0, 2], d[1, 2]) > 3.0 * math.hypot(s1, sxy)
                     or abs(math.atan2(d[1, 0], d[0, 0])) > 3.0 * math.hypot(y1, syaw)):
                 return
+        self._reset(pose.header, pose.pose.pose, list(pose.pose.covariance))
+        p = pose.pose.pose
+        self.get_logger().warn(f"{self.reset_count} tag poses agree but not with the Kalman filter: reset to "
+                               f"x {p.position.x:.3f} y {p.position.y:.3f} "
+                               f"yaw {math.degrees(2 * math.atan2(p.orientation.z, p.orientation.w)):.1f} deg")
+
+    def _on_measured(self, m: PoseWithCovarianceStamped) -> None:
+        self._reset(m.header, m.pose.pose, list(m.pose.covariance))
+        self.strafed_at = None
+        self.stood.clear()
+        self.pub_doubt.publish(Bool(data=False))
+
+    def _reset(self, header, pose, cov: list) -> None:
         reset = PoseWithCovarianceStamped()
-        reset.header = pose.header
-        reset.pose.pose = pose.pose.pose
-        cov = list(pose.pose.covariance)
+        reset.header, reset.pose.pose = header, pose
         cov[14] = cov[21] = cov[28] = 1e-6
         reset.pose.covariance = cov
         self.pub_reset.publish(reset)
         self.resets += 1
         self.strays.clear()
-        p = pose.pose.pose
-        self.get_logger().warn(f"{self.reset_count} tag poses agree but not with the Kalman filter: reset to "
-                               f"x {p.position.x:.3f} y {p.position.y:.3f} "
-                               f"yaw {math.degrees(2 * math.atan2(p.orientation.z, p.orientation.w)):.1f} deg")
+
+    def _after_strafe(self, view: str, pose: PoseWithCovarianceStamped, t: Time, map_T_base: np.ndarray, sxy: float,
+                      syaw: float, est: np.ndarray, odom_T_base: np.ndarray) -> bool:
+        """Standing after a strafe: once two views agree, the filter starts again from them (see the top). True: it did."""
+        if t.nanoseconds * 1e-9 <= self.drove_at + 0.1:          # a picture from before it stood
+            return False
+        now = (map_T_base, sxy, syaw)
+        seen = {v: (m @ odom_T_base, s, a) for v, (m, s, a) in self.stood.items()}      # carried on by the gyro, should it have turned
+        self.stood[view] = (map_T_base @ np.linalg.inv(odom_T_base), sxy, syaw)
+        before, others = seen.get(view), [s for v, s in seen.items() if v != view]
+        for n in range(len(others), 0, -1):                      # as many views as agree, this one among them
+            got = next(filter(None, (weighed([now, *some]) for some in combinations(others, n))), None)
+            if got:
+                break
+        else:
+            # 12/26: behind the ramp only the gimbal at -90 saw a tag, 39 cm off
+            got, n = weighed([before, now]) if before and not others and sxy <= SOLO_M else None, 0
+            if not got or abs(math.remainder(got[2] - math.atan2(est[1, 0], est[0, 0]), 2 * math.pi)) > 3.0 * math.sqrt(syaw ** 2 + self.filter_var[2]):
+                return False                                     # no two agree: wait for the next pictures
+            got = (*got[:3], sxy ** 2, syaw ** 2)                # two pictures of one view share their error
+        self.strafed_at = None
+        self.stood.clear()
+        x, y, yaw, vxy, vyaw = got
+        off = math.hypot(est[0, 2] - x, est[1, 2] - y)
+        own, own_yaw = max(self.filter_var[:2]) + self.strafe_sigma ** 2, self.filter_var[2] + math.radians(1.0) ** 2
+        k, k_yaw = vxy / (vxy + own), vyaw / (vyaw + own_yaw)    # the filter's share
+        x, y = x + k * (est[0, 2] - x), y + k * (est[1, 2] - y)
+        yaw += k_yaw * math.remainder(math.atan2(est[1, 0], est[0, 0]) - yaw, 2 * math.pi)
+        p = Pose()
+        p.position.x, p.position.y = float(x), float(y)
+        p.orientation.z, p.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
+        cov = [0.0] * 36
+        cov[0] = cov[7] = (1.0 - k) * vxy
+        cov[35] = (1.0 - k_yaw) * vyaw
+        self._reset(pose.header, p, cov)
+        self.pub_doubt.publish(Bool(data=False))
+        self.get_logger().info(f"after a strafe {n + 1} view(s) put the car {off * 100:.1f} cm from the filter's place: started again "
+                               f"from x {x:.3f} y {y:.3f} yaw {math.degrees(yaw):.1f} deg, 1 sigma {math.sqrt(cov[0]) * 100:.1f} cm")
+        return True
 
     def _snap(self) -> None:
         """map -> odom from the pending tag pose, once odom reaches its time (dropped after 1 s)."""
