@@ -7,6 +7,10 @@
 Arguments:
   armed    false | true   wheels and gimbal (false: they only report what they would do)
   cameras  none | gimbal | left | right, comma separated (default gimbal). Never all three USB cameras at once.
+           gimbal,right: the car is also located with the right camera (a wall's tag beside it, without turning the
+           gimbal). The left one only gives pictures: some came torn (11/23), the cause is still looked for.
+  sides    false | true   the right and the left camera in turns, a picture of each whenever the car has stopped, to
+           locate it (side_cameras_node.py): five cameras, never more than two of the USB ones at once
   csi      none | front | rear, comma separated (default front,rear): the CSI cameras, through tools/csi_bridge.py on
            the Pi (ros2/run.sh starts it). The car's tools use the gimbal camera with both CSI cameras, never the side
            USB cameras with them.
@@ -15,7 +19,7 @@ Arguments:
            camera's picture and the IMU box are off in both (tick them under Displays when wanted). rviz2 can also be
            opened and closed on its own while the car runs:
              ./run.sh rviz2 -d /ws/install/car_bringup/share/car_bringup/rviz/car.rviz
-  localize true | false   tag_localizer: the car's place in the arena from the tags the gimbal and CSI cameras see
+  localize true | false   tag_localizer: the car's place in the arena from the tags the gimbal, CSI and right cameras see
   ekf      true | false   the Kalman filter (robot_localization, car_bringup/ekf_params.py) weighs odometry, the gyro
            and the tag poses into map -> odom; false: tag_localizer moves map -> odom to each good tag pose itself
   map      latest | <path to map.yaml> | ""   the map arena_map shows (latest: the newest explore_map map; "": walls)
@@ -56,6 +60,9 @@ from car_bringup.car_server import car_nav
 from car_bringup.lidar_launch import PORT as LIDAR_PORT, SLAM_DELAY, lidar_nodes
 
 
+SECOND_USB_S = 5.0
+
+
 def _rviz(context):
     choice = LaunchConfiguration("rviz").perform(context)
     if choice in ("false", "none", ""):
@@ -80,15 +87,25 @@ def _tag_cameras(context):
     """The cameras the car is located with, in this launch (none: it is not)."""
     if LaunchConfiguration("lidar").perform(context) == "slam" or LaunchConfiguration("localize").perform(context) != "true":
         return []
-    return [r for r in ("gimbal", "front", "rear") if r in _names(context, "cameras") + _names(context, "csi")]
+    on = [r for r in ("gimbal", "front", "rear", "right") if r in _names(context, "cameras") + _names(context, "csi")]
+    return on + (["right", "left"] if LaunchConfiguration("sides").perform(context) == "true" else [])
 
 
 def _cameras(context):
     roles, csi = _names(context, "cameras"), _names(context, "csi")
     if len(roles) > 2:
         raise RuntimeError("at most two USB cameras at once (the gimbal camera plus one): the USB bus drops")
-    nodes = [Node(package="car_bringup", executable="usb_camera_node", name=f"{role}_camera",
-                  parameters=[{"role": role}], output="screen") for role in roles]
+    sides = LaunchConfiguration("sides").perform(context) == "true"
+    if sides and set(roles) - {"gimbal"}:
+        raise RuntimeError("sides:=true switches the left and right cameras itself: leave them out of cameras:=")
+    # a side camera: fewer pictures (its tags are looked at 2 a second), and after the others: four cameras started at
+    # once pulled the battery's 5 V down (11/23)
+    usb = [Node(package="car_bringup", executable="usb_camera_node", name=f"{role}_camera",
+                parameters=[{"role": role, "fps": 10.0 if role == "gimbal" else 5.0}], output="screen") for role in roles]
+    nodes = usb[:1] + [TimerAction(period=SECOND_USB_S, actions=[node]) for node in usb[1:]]
+    if sides:
+        nodes.append(TimerAction(period=SECOND_USB_S, actions=[
+            Node(package="car_bringup", executable="side_cameras", output="screen")]))
     nodes += [Node(package="car_bringup", executable="csi_camera_node", name=f"{role}_camera",
                    parameters=[{"role": role}], output="screen") for role in csi]
     if LaunchConfiguration("lidar").perform(context) == "slam":
@@ -151,6 +168,7 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument("armed", default_value="false"),
         DeclareLaunchArgument("cameras", default_value="gimbal"),
         DeclareLaunchArgument("csi", default_value="front,rear"),
+        DeclareLaunchArgument("sides", default_value="false"),
         DeclareLaunchArgument("rviz", default_value="true"),
         DeclareLaunchArgument("localize", default_value="true"),
         DeclareLaunchArgument("ekf", default_value="true"),

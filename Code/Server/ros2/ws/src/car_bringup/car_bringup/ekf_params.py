@@ -7,7 +7,7 @@ Inputs, each with the covariance its node gives:
   odom0  /odom twist vx, vy        the velocity odom_node drove (commanded x the battery's speed scale, start loss off):
                                    1 mm/s standing, 5 mm/s + 5 % driving
   imu0   /imu/data vyaw            the z gyro (bias removed, gyro_z_scale), 0.18 deg/s
-  poseN  /tag_pose/<camera>        x, y, yaw from the wall tags, one input per camera (gimbal, front, rear), stamped
+  poseN  /tag_pose/<camera>        x, y, yaw from the wall tags, one input per camera (gimbal, front, rear, right, left), stamped
                                    with the picture's time: smooth_lagged_data replays the filter from there, so a
                                    picture that took 0.3 s to work out still lands where the car was
 A tag pose more than `REJECT_SIGMA` sigmas (Mahalanobis, the filter's and the pose's covariance together) from the

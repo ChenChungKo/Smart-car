@@ -20,7 +20,7 @@ from pathlib import Path
 
 TOPICS = (
     "/odom", "/odometry/filtered", "/imu/data",
-    "/tag_pose", "/tag_pose/gimbal", "/tag_pose/front", "/tag_pose/rear", "/set_pose",
+    "/tag_pose", "/tag_pose/gimbal", "/tag_pose/front", "/tag_pose/rear", "/tag_pose/right", "/tag_pose/left", "/set_pose",
     "/cmd_vel", "/base/cmd_applied", "/joint_states", "/ultrasonic", "/battery",
     "/tf", "/tf_static",
     "/lap/plan", "/lap/trail", "/lap/goal",

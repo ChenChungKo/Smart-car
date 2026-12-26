@@ -174,8 +174,9 @@ map（場地：左下角兩面牆的內側交點）
 | ultrasonic_node | 超音波 / ultrasonic.py；0.5 秒沒有回音（例如電路板沒電）就不發布 | `/ultrasonic` | |
 | battery_node | 電池電壓 / adc.py；沒有電池時 `present` 是 false、電壓可能是 NaN，要先看 `present` | `/battery` | |
 | usb_camera_node | USB 相機 / foot_cam.py（錯位畫格用 camera_panel.is_torn 濾掉） | `/camera/<gimbal\|left\|right>/image_raw`、`/camera/<…>/camera_info`（魚眼 equidistant，calibration_patterns 的 K、D） | |
+| side_cameras_node | 左、右 USB 相機輪流（`sides:=true` 才有）：停車後各拍一張，行車時關著、只保持不進入省電（v4l2_still.py 直接用 V4L2，開關一支 0.4 秒；驅動程式標示損壞的畫面不用） | `/camera/<right\|left>/image_raw`、`/camera/<…>/camera_info` | `/odom`、`/pose_unconfirmed` |
 | csi_camera_node | 車頭/車尾 CSI 相機 / 主機上的 tools/csi_bridge.py（aruco_localizer.CsiGrabber，1280×960）經 /dev/shm（csi_shm.py） | `/camera/<front\|rear>/image_raw`、`/camera/<…>/camera_info`（每秒 4 張） | |
-| tag_localizer | 牆上標籤 / aruco_localizer.py（雲台、車頭、車尾相機；雲台靜止時的畫面；每支每秒最多 2 張；影像用 reliable 接收，只留最新一張——12/11 桌上 30 秒：best effort 車頭 57–77 張、車尾 9–26 張，reliable 123–150 張，CPU 52% → 85% 一核；擬合允許車子稍微傾斜、高度稍有不同（`fit_tilt`，12/14：離標籤 18 cm 時平貼地面的擬合差 3–5 cm、6°，改後 1.5 cm 內）；車子和雲台都沒動、看到同一組標籤時，同一支相機 `repeat_window_s`（5 秒）內第 k 筆的 σ 乘上 √(k(k−1))，加起來最多算兩筆，濾波器才不會被同一個偏差的位置越平均越有自信） | `/tag_pose`、`/tag_pose/<相機>`（map 座標，附誤差）；濾波器跟丟時 `/set_pose` | `/camera/<gimbal\|front\|rear>/image_raw`、`/joint_states`、`/imu/data`、`/odom`、`/odometry/filtered`、TF |
+| tag_localizer | 牆上標籤 / aruco_localizer.py（雲台、車頭、車尾相機，`cameras:=gimbal,right` 時加上右相機，`sides:=true` 時加上左右相機；雲台靜止時的畫面；每支每秒最多 2 張；影像用 reliable 接收，只留最新一張——12/11 桌上 30 秒：best effort 車頭 57–77 張、車尾 9–26 張，reliable 123–150 張，CPU 52% → 85% 一核；擬合允許車子稍微傾斜、高度稍有不同（`fit_tilt`，12/14：離標籤 18 cm 時平貼地面的擬合差 3–5 cm、6°，改後 1.5 cm 內）；車子和雲台都沒動、看到同一組標籤時，同一支相機 `repeat_window_s`（5 秒）內第 k 筆的 σ 乘上 √(k(k−1))，加起來最多算兩筆，濾波器才不會被同一個偏差的位置越平均越有自信） | `/tag_pose`、`/tag_pose/<相機>`（map 座標，附誤差）；濾波器跟丟時 `/set_pose` | `/camera/<gimbal\|front\|rear\|right\|left>/image_raw`、`/joint_states`、`/imu/data`、`/odom`、`/odometry/filtered`、TF |
 | ekf_filter_node | robot_localization 卡爾曼濾波器（參數在 car_bringup/ekf_params.py） | TF map→odom、`/odometry/filtered` | `/odom` 速度、`/imu/data` 轉速、各相機的 `/tag_pose/<相機>` |
 | motion_node | 原地轉指定角度、直走／平移指定距離（action `/turn`、`/drive`，型別在 car_interfaces）；超音波太近、碰到坡道、側傾，或 IMU、超音波、里程計沒資料就停；轉向學到的滑行時間存在 `ws/state/motion_node.json`，下次開機沿用 | `/cmd_vel`、`/gimbal/pan_deg` | `/imu/data`、`/odom`、`/ultrasonic`、`/joint_states` |
 | lap_node | 繞坡道（action `/lap`）：tools/ramp_lap.py 的流程和路線規劃原封不動（存好的地圖 route_follow_debug/lap_map、body_plan 依車身外形找路、一段一段開、每段停下重新定位），開車用 `/turn`、`/drive`，位置用卡爾曼濾波器（不夠確定時照原本用牆的回音，再不行就雲台轉一圈找標籤），坡道腳用車頭相機；地圖這階段不更新；繞回去的路線在對齊、爬坡時就在背景先算好（從預計落地的位置），之後每圈沿用上一圈（或 dry run）的路線；偏離路線時先在 30 cm 內找原路線上的點接回（0.3 秒），接不回才整條重算（12/14 下坡後每次重算 10–16 秒） | `/turn`、`/drive`（action client）、`/gimbal/pan_deg`、`/lap/plan`、`/lap/trail`、`/lap/goal`、`/lap/ramp`（手動給定的坡道：黃色虛線框；dry run 時加上越過坡道的黃線；不是感知到的） | `/odometry/filtered`、`/ultrasonic`、`/camera/front/image_raw`（只在找坡道腳時）、`/battery` |
@@ -232,7 +233,15 @@ Pi 跑的是 Debian，ROS 2 Jazzy 裝在 Docker 容器（`car_ros:jazzy`）裡�
 ./run.sh ros2 launch car_bringup car.launch.py                    # 只讀感測器，輪子和雲台不動，開 rviz2
 ./run.sh ros2 launch car_bringup car.launch.py armed:=true        # 可以開車
 ./run.sh ros2 launch car_bringup car.launch.py cameras:=gimbal,left rviz:=false
+./run.sh ros2 launch car_bringup car.launch.py armed:=true cameras:=gimbal,right   # 定位多用右相機（預設不用）
+./run.sh ros2 launch car_bringup car.launch.py armed:=true sides:=true             # 5 支相機定位：停車時左右輪流拍（預設不用）
 ```
+
+右相機旁邊的牆上有標籤時，不用轉雲台就能定位（11/09 的 21 個尺量位置：中位數差 1.1 cm，標籤在 55 cm 內時最多 1.8 cm）。
+`cameras:=gimbal,left` 的左相機只給畫面、不參與定位（11/23 有錯位的畫面，原因還在查）。
+
+`sides:=true`：雲台、車頭、車尾一直開；左右相機在每次停車後各開一下、拍一張（停車後約 0.5 秒和 0.9 秒），車子一動就關。
+三支 USB 相機不能同時開（雲台一轉 USB 會斷線），所以同時最多開兩支；平移後位置還沒確認時，左右會多拍幾輪（最多 4 輪）。
 
 launch 的終端機要一直開著，按 Ctrl+C 會關掉全部節點。要叫車子做事時，另開一個終端機下指令。
 不要直接關掉終端機視窗：容器會留在背景繼續跑。這時用下面這行結束（等於按 Ctrl+C）。不要用 `docker stop`：它等 10 秒後強制砍掉，

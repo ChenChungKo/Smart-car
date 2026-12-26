@@ -3,7 +3,7 @@
 The car's own localiser (aruco_localizer.py: detection on the raw and the rectified fisheye picture, one joint fit of
 every tag corner, the largest set of tags that agree) on the pictures of camera/<role>/image_raw. Where the camera is
 on the car comes from TF (base_footprint -> <role>_camera_optical; for the gimbal that follows /joint_states, the same
-pose as gimbal_mount.car_T_camera), so any pan works and the left/right cameras can be added. The latest TF is used:
+pose as gimbal_mount.car_T_camera), so any pan works and a side camera can be added. The latest TF is used:
 pictures are only taken with the gimbal settled, and /joint_states (10 Hz) is often older than the picture.
 
 Each camera is looked at `max_rate_hz` times a second at most (2: a 1280 x 960 CSI picture takes two detections, raw
@@ -18,8 +18,9 @@ later than the command) and while the car turns faster than `max_turn_dps` (smea
 /tag_pose (geometry_msgs/PoseWithCovarianceStamped, frame map = the arena: origin at the inside corner of the bottom and
 left walls, arena_map.json): base_footprint at the picture's time, one per picture; the same on /tag_pose/<camera>,
 one topic per camera (a filter can weigh each camera as its own measurement). 1 sigma as the car's tools take it:
-the gimbal by its nearest tag (patrol/sensing.py look_sigmas, measured: 2.4 cm within 0.5 m ... 12 cm at 1.0-1.2 m;
-heading 3-5 deg); the front and rear CSI cameras by the tag count and the nearest tag (pose_kalman.tag_noise x
+the USB cameras (gimbal, left, right: one model) by their nearest tag (patrol/sensing.py look_sigmas, measured: 2.4 cm within
+0.5 m ... 12 cm at 1.0-1.2 m; heading 3-5 deg; the right camera at the 21 ruler places of 11/09: 1.1 cm, within 0.55 m at most
+1.8 cm and 1.7 deg); the front and rear CSI cameras by the tag count and the nearest tag (pose_kalman.tag_noise x
 vio.VioFilter.TAG_SIGMA 0.5); larger while the car turns.
 
 map -> odom (`publish_tf`, until the Kalman filter of step 2 publishes it): from every pose within `snap_sigma_m`,
@@ -64,16 +65,17 @@ from aruco_localizer import ArucoLocalizer      # Code/Server/aruco_localizer.py
 
 
 SOLO_M = 0.035
+USB_CAMERAS = ("gimbal", "left", "right")
 
 
 def look_sigmas(nearest_m: float) -> tuple[float, float]:
-    """(m, rad) of one gimbal look by its nearest tag: patrol/sensing.py look_sigmas (kept equal; that module's imports
+    """(m, rad) of one USB camera's look by its nearest tag: patrol/sensing.py look_sigmas (kept equal; that module's imports
     are too heavy here)."""
     return math.hypot(0.02, 0.10 * nearest_m ** 2), math.radians(math.hypot(3.0, 3.0 * nearest_m ** 2))
 
 
 def tag_sigmas(tag_count: int, nearest_m: float) -> tuple[float, float]:
-    """(m, rad) of a fixed camera's pose: pose_kalman.tag_noise x vio.VioFilter.TAG_SIGMA (kept equal)."""
+    """(m, rad) of a CSI camera's pose: pose_kalman.tag_noise x vio.VioFilter.TAG_SIGMA (kept equal)."""
     far = nearest_m > 0.85 or tag_count < 2
     sigma_xy = 0.03 if tag_count >= 2 and nearest_m <= 0.85 else (0.12 if far else 0.05)
     sigma_yaw = math.radians(4.0 if tag_count >= 2 else 12.0)
@@ -249,7 +251,7 @@ class TagLocalizer(Node):
             return
         self.used += 1
         nearest = min(f.distance for f in joint.fixes)
-        if role == "gimbal":
+        if role in USB_CAMERAS:
             sxy, syaw = look_sigmas(nearest)
         else:
             sxy, syaw = tag_sigmas(len({f.tag_id for f in joint.fixes}), nearest)
