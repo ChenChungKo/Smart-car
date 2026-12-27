@@ -28,6 +28,12 @@ cd Code/Server/ros2
 ./run.sh ros2 launch car_bringup car.launch.py armed:=true   # 可以開車
 ```
 
+## 車子的 3D 模型
+
+[![車子的 3D 模型](Code/Server/ros2/car_model/images/windows_3_car.jpg)](Code/Server/ros2/car_model/README.md)
+
+照實車尺寸畫的外觀模型，可以在 Windows 的瀏覽器裡轉動查看：[開啟方法](Code/Server/ros2/car_model/README.md#在-windows-上開啟)
+
 ## 目前車體改裝摘要
 
 - 馬達齒比改為 `1:120`，原本為 `1:48`

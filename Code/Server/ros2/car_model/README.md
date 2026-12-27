@@ -2,7 +2,7 @@
 
 照實車尺寸畫的外觀模型，包含原廠套件和後來加裝的零件（五支相機、IMU、USB 集線器、音效卡、喇叭）。可以在 RViz 裡轉動查看，也有一個給 Windows 用的檔案。
 
-![模型在 RViz 裡的樣子](preview.jpg)
+![模型在 RViz 裡的樣子](images/rviz.jpg)
 
 這個模型只管外觀，**還沒有接進正式的 `car.launch.py`**，所以不影響車子的定位和行駛。
 
@@ -18,12 +18,43 @@ bash Code/Server/ros2/car_model/show.sh
 
 ## 在 Windows 上開啟
 
-下載 [car.glb](car.glb)，整台車都在這一個檔案裡，尺寸和實車相同。
+不用安裝任何軟體，用 Edge 或 Chrome 就可以。整台車都在 [car.glb](car.glb) 這一個檔案裡，尺寸和實車相同。
 
-- **瀏覽器**：把檔案拖進 <https://sandbox.babylonjs.com>
-- **PowerPoint**：「插入」→「3D 模型」→「此裝置」
+### 最快：點連結直接看
 
-檔案格式檢查過，但還沒有在 Windows 上實際開過。
+**[在瀏覽器裡開啟車子模型](https://sandbox.babylonjs.com/?assetUrl=https://raw.githubusercontent.com/ChenChungKo/Smart-car/main/Code/Server/ros2/car_model/car.glb)**
+
+檔案約 6 MB，要等幾秒才會出現。
+
+### 下載後再開
+
+**1. 下載檔案。** 打開 [car.glb](car.glb) 的頁面，按右上角的下載圖示。
+
+![GitHub 頁面上的下載按鈕](images/windows_1_download.png)
+
+**2. 打開 <https://sandbox.babylonjs.com>，把 car.glb 拖進網頁。** 也可以按右下角的箭頭選檔案。
+
+![把檔案拖進網頁](images/windows_2_drop.png)
+
+**3. 車子就會出現。**
+
+![在瀏覽器裡打開的樣子](images/windows_3_car.jpg)
+
+| 操作 | 效果 |
+|---|---|
+| 左鍵拖曳 | 轉動 |
+| 滾輪 | 放大、縮小 |
+| 右鍵拖曳 | 平移 |
+
+### 放進 PowerPoint
+
+1. 先照上面第 1 步下載 car.glb。
+2. 選「插入」→「3D 模型」→「此裝置」，選 car.glb。
+3. 拖曳模型正中間的圖示可以轉動角度。
+
+電腦版的 Microsoft 365 有這個功能；較舊的版本（2016 以前）通常沒有「3D 模型」按鈕。
+
+> 截圖是在樹莓派的 Chromium 上拍的，網頁內容和 Windows 上相同。PowerPoint 的步驟還沒有實際試過。
 
 ## 檔案
 
