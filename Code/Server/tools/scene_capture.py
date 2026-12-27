@@ -50,8 +50,8 @@ OUT = SERVER / "route_follow_debug" / "scene"
 SETTLE_S = 0.35            # after the pan servo has arrived (standing: no hurry; the picture must not be smeared)
 TRAVEL_S_PER_DEG = 0.14 / 60.0
 SONIC_READS = 3
-SONIC_FRESH_S = 1.0        # ultrasonic.py gives the median of the last 9 echoes (most of a second): after a pan the
-                           # readings begin this long after the gimbal arrived, or they still hold the last direction
+SONIC_FRESH_S = 1.0        # a reading is the median of the last few echoes (SafetySensors: 3), so after a pan it still holds the last
+                           # direction. capture() counts the new echoes and waits this long at most; others wait this long
 SAME_FRAME = 6.0           # mean |difference| (grey levels, 160x120) above which two frames of a standing car disagree
 FRAME_TRIES = 3
 MOVED_PX = 2.0             # the start and end pictures of a fixed CSI camera shifted by more: the car was touched
@@ -182,7 +182,9 @@ class Rig:
             except BlockingIOError:
                 time.sleep(0.05 * (attempt + 1))
         travel = abs(pan - before) if before is not None else 180.0
-        time.sleep(0.12 + travel * TRAVEL_S_PER_DEG + SETTLE_S)
+        time.sleep(0.12 + travel * TRAVEL_S_PER_DEG)
+        self.echoes_before = self.sensors.sonic.sensor.echoes          # from here on they come from the new direction
+        time.sleep(SETTLE_S)
         self.pan_deg = pan
 
     def gimbal_fixes(self, frame, pan: float) -> list:
@@ -213,6 +215,15 @@ class Rig:
         reads = [self.sonar.read(time.monotonic(), 0.5) for _ in range(SONIC_READS)]
         return [r for r in reads if r is not None]
 
+    def sonic_here(self) -> list[float]:
+        """The readings once they hold only echoes of the direction the gimbal stands in: as many new ones as a reading is made of,
+        and one more, as the first may have been sent while it still turned. They come while it settles and the picture is
+        taken; where few or none come back, SONIC_FRESH_S after that."""
+        sonic, end = self.sensors.sonic, time.monotonic() + SONIC_FRESH_S
+        while sonic.sensor.echoes <= self.echoes_before + sonic.queue_len and time.monotonic() < end:
+            time.sleep(0.005)
+        return self.sonic()
+
     def capture(self, folder: Path, pans=None) -> dict:
         """The sweep at `pans` (default all of self.pans), each pan's picture, echoes and tags; front and rear before and after."""
         folder.mkdir(parents=True, exist_ok=True)
@@ -232,10 +243,8 @@ class Rig:
             self.progress(folder, obs)
         for pan in (self.pans if pans is None else pans):
             self.point(pan)
-            arrived = time.monotonic()
             frame, diff, tries = steady_pair(self.feed.fresh)
-            time.sleep(max(0.0, arrived + SONIC_FRESH_S - time.monotonic()))
-            echo = self.sonic()
+            echo = self.sonic_here()
             cv2.imwrite(str(folder / f"gimbal_pan{pan:+04.0f}.jpg"), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
             found, _fx = self.loc.detect("gimbal", cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
             fixes = self.gimbal_fixes(frame, pan)
