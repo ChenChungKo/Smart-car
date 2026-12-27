@@ -246,6 +246,15 @@ class Live:
         except OSError:
             pass
 
+    def after(self, text: str, why: str = "", **values) -> None:
+        """Once closed: what is worked out from the stored run is still shown in the windows."""
+        self.doing(text, why)
+        self.put(**values)
+        try:
+            self._write()
+        except OSError:
+            pass
+
 
 def window(root: Path) -> None:
     import math

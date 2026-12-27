@@ -29,6 +29,8 @@ it drives the first straight piece of the way (at most MAX_SEG_M), turns to look
 when no place would show MIN_GAIN cm^2 more; then it goes back to where it started.
 Things the cameras missed: the ultrasonic, ahead while driving, stops the car when an echo comes nearer than where the
 move ends. Floor never seen is never driven on.
+When it is done and the car stands, tools/ramp_side.py looks for the ramp in the run's pictures (ramp_found.json, .png): shown
+beside the one given by hand, not used by the laps.
 
 Before --arm: the battery in (the board has no power on the bench supply alone), only the blocks in the arena, the car
 put with 20 cm all round, the 車上 IMU viewer closed (it holds the cameras), nobody touching the car while it looks.
@@ -75,6 +77,7 @@ HEADING_OK_DEG = 3.0
 SONIC_EXTRA_M = 0.04      # driving: an echo nearer than where the move ends + this is something on the way
 SONIC_SETTLE_S = 0.25     # readings begun this long after the drive started (the gimbal faces ahead by then)
 MIN_BATTERY_V = 6.8
+RAMP_LOOK_S = 180.0       # after the run: looking for the ramp in its pictures takes 9-33 s
 SLOPE_STOP_S = 0.1        # a drive the plan put on the floor that tilts past ramp_track.SLOPE_DEG this long met a slope:
                           # it stops, backs down to the floor and marks the way (tools/ramp_track.py)
 ROLL_STOP_DEG = 6.0       # any move whose roll goes this far from where it started stops (a wheel over an edge)
@@ -822,6 +825,37 @@ def wrap(a: float) -> float:
     return (a + math.pi) % (2 * math.pi) - math.pi
 
 
+def look_for_ramp(root: Path, live) -> None:
+    """tools/ramp_side.py on the run just made. The car stands, its hardware is closed and the map is saved: nothing that goes
+    wrong here can touch them. The result is shown beside the ramp given by hand; the laps still use that one."""
+    import os
+    import signal
+    import subprocess
+    import ramp_side
+    live.after("建圖完成，正在從照片找坡道（約半分鐘）")
+    child = None
+    try:
+        child = subprocess.Popen([sys.executable, str(SERVER / "tools" / "ramp_side.py"), root.name], stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        text = child.communicate(timeout=RAMP_LOOK_S)[0]
+        if child.returncode:
+            raise RuntimeError(text.strip().splitlines()[-1] if text.strip() else f"exit code {child.returncode}")
+        found = json.loads((root / "ramp_found.json").read_text(encoding="utf-8"))
+        what, why = ramp_side.in_chinese(found)
+        hand = ramp_side.corners(ramp_side.BY_HAND)
+        live.after("建圖完成。" + what, why, ramp=[*map(min, zip(*hand)), *map(max, zip(*hand))],
+                   ramp_found=ramp_side.corners(found["ramp"]) if found["ramp"] else None)
+    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001
+        text = f"looking for the ramp: {exc!r}"
+        live.after("建圖完成", "找坡道已停止" if isinstance(exc, KeyboardInterrupt) else f"找坡道時出錯：{exc}")
+        if child is not None and child.poll() is None:
+            os.killpg(child.pid, signal.SIGKILL)        # its workers too
+            child.wait()
+    print(text, flush=True)
+    with open(root / "console.log", "a", encoding="utf-8") as log:
+        log.write(text.rstrip() + "\n")
+
+
 def explore(opts) -> None:
     from scene_capture import Rig, pose_text
     run = "explore-" + time.strftime("%Y%m%d-%H%M%S")
@@ -1064,6 +1098,8 @@ def explore(opts) -> None:
         (root / "events.json").write_text(json.dumps(dict(events=events, trail=trail), default=float, indent=1))
         say(f"saved in {root} (map.pgm + map.yaml, map_final.png)")
         log.close()
+    if opts.arm and end == "建圖完成" and (root / "map.pgm").exists():
+        look_for_ramp(root, live)
 
 
 def main() -> None:

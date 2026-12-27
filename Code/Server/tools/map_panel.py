@@ -49,6 +49,7 @@ REFRESH_MS = 100
 SHARED = Path("/dev/shm/car_live.json")
 LIVE_CELL_PX, LIVE_MARGIN_M, LIVE_CELL_M = 4, 0.15, 0.01       # live_map.png（tools/live_view.py SCALE，stop_map 的格子）
 RAMP = (200, 120, 0)
+RAMP_FOUND = (230, 90, 220)
 VIEW_OPEN = Path("/dev/shm/car_view_open")       # 每秒碰一下：ROS 的 gui_bridge 看到才寫資料，視窗關著就不花 CPU
 VIEWS = {"arena": "場地地圖", "lidar": "光達地圖"}
 LEGEND = {"arena": "橘線 = 走過的軌跡　綠線 = 規劃路線　紅 = 有東西　綠底 = 看過是空的　深灰 = 還沒看過　藍綠 = 剛看到，還沒進地圖　藍扇形 = 雲台　藍 = 坡道",
@@ -476,6 +477,8 @@ class MapPanel:
         if self.live is not None and self.live.get("ramp"):
             rx0, ry0, rx1, ry1 = self.live["ramp"]
             cv2.rectangle(img, self.px(rx0, ry1), self.px(min(rx1, self.aw), ry0), RAMP, 2)
+        if self.live is not None and self.live.get("ramp_found"):          # 建圖後從照片找到的（tools/ramp_side.py）
+            cv2.polylines(img, [np.array([self.px(*q) for q in self.live["ramp_found"]], np.int32)], True, RAMP_FOUND, 2, cv2.LINE_AA)
         if self.live is not None and self.live.get("goal"):
             cv2.circle(img, self.px(*self.live["goal"][:2]), 6, PLAN, 2, cv2.LINE_AA)
         if self.path:
