@@ -1,11 +1,12 @@
 # Smart Car：五相機自走車
 
 用 Freenove 4WD 套件（Raspberry Pi 5、麥克納姆輪）改裝的自走車。車子在 139 × 140 cm 的場地裡，靠相機和牆上的
-ArUco 標籤知道自己在哪裡，自己建地圖、避開障礙物、開上坡道再繞回來。目前以 **ROS 2 Jazzy** 為主。
+ArUco 標籤知道自己在哪裡，自己建地圖、避開障礙物、開上坡道再繞回來。目前以 **ROS 2 Jazzy**（Ubuntu 24.04）為主。
 
-[![車子的 3D 模型](Code/Server/ros2/car_model/images/windows_3_car.jpg)](Code/Server/ros2/car_model/README.md)
+[![車子的 3D 模型，自動旋轉一圈](Code/Server/ros2/car_model/images/car_spin.gif)](https://sandbox.babylonjs.com/?assetUrl=https://raw.githubusercontent.com/ChenChungKo/Smart-car/main/Code/Server/ros2/car_model/car.glb)
 
-這是照實車尺寸畫的 3D 模型，可以在瀏覽器裡轉動查看：[開啟方法](Code/Server/ros2/car_model/README.md#在-windows-上開啟)
+**[點圖片或這裡，用滑鼠轉動車子](https://sandbox.babylonjs.com/?assetUrl=https://raw.githubusercontent.com/ChenChungKo/Smart-car/main/Code/Server/ros2/car_model/car.glb)**：會開啟另一個網頁，等幾秒就會出現。左鍵拖曳轉動，滾輪縮放。
+這是照實車尺寸畫的 3D 模型，也可以[下載或在 RViz 裡看](Code/Server/ros2/car_model/README.md)。
 
 ## 目前做到哪裡
 
@@ -69,7 +70,7 @@ ArUco 標籤知道自己在哪裡，自己建地圖、避開障礙物、開上�
 
 | 部件 | 內容 |
 |---|---|
-| 電腦 | Raspberry Pi 5，Debian 13；ROS 2 跑在 Docker 容器裡 |
+| 電腦 | Raspberry Pi 5（8 GB） |
 | 底盤 | 4 個麥克納姆輪，馬達減速比改成 1:120（原廠 1:48），**沒有編碼器**；車身 27.5 × 17 cm |
 | 相機 5 支 | 車頭、車尾各一支 CSI 魚眼；左、右各一支 USB 魚眼；雲台上一支 USB，可以左右、上下轉 |
 | 超音波 | 裝在雲台上，跟著左右轉 |
@@ -82,6 +83,20 @@ ArUco 標籤知道自己在哪裡，自己建地圖、避開障礙物、開上�
 - 場地尺寸、牆上標籤的位置：[arena_map.json](Code/Server/arena_map.json)
 - 左相機目前會送出錯位的畫面，是相機本身或它的線壞了，準備換新的。程式會避開壞掉的畫面。
 - 後來加裝的 6 個紅外線避障感測器已經拆掉，原廠的循跡感測器沒有使用。舊程式裡還看得到它們。
+
+## 軟體版本
+
+| 項目 | 版本 |
+|---|---|
+| ROS 2 | **Jazzy Jalisco** |
+| ROS 2 的執行環境 | **Ubuntu 24.04 LTS**（noble），跑在 Docker 容器裡 |
+| Raspberry Pi 本身的系統 | Debian 13（trixie），64 位元 |
+| Python | 容器裡 3.12，Pi 上 3.13 |
+| OpenCV | 4.10.0，兩邊相同 |
+| 主要的 ROS 套件 | robot_localization 3.8、slam_toolbox 2.8、Nav2 1.3、RViz 14.1 |
+
+Pi 上裝的是 Debian，ROS 2 Jazzy 的官方套件是給 Ubuntu 24.04 用的，所以放在容器裡執行，不用重灌 Pi。
+以上是 2026/12/28 在車上查到的版本。
 
 ## 開始使用
 
