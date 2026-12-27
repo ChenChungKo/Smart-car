@@ -1,11 +1,37 @@
-# 四相機環景：啟動、拍攝與注意事項
+# 早期做法：四支相機拼成俯視環景（2026-08 ~ 09）
 
-更新日期：2026-08-06  
-外參目錄：`calibration_patterns/bev_extrinsic_metric_auto/`（公制棋盤，**無俯看圖**）
+> **這是早期的紀錄，現在直接執行拼不起來。** 相機的位置在那之後改過：車尾的 USB 相機搬到雲台上，車尾改裝 CSI 相機；
+> 前後換了鏡頭；左右相機交換了 USB 孔，也調過高度。要再用，四支相機都要重新校正。現在的相機配置看
+> [camera_hardware.json](../../Code/Server/camera_hardware.json)。
 
-拼接能對齊的關鍵是 `metric_layout_aug3.json` 裡**四面棋盤的地面座標**＋車身四角（cm），不是俯看參考圖。
+把前、後、左、右四支魚眼相機的畫面攤平到地面上，拼成一張從正上方看下來的圖。這是幾何方法（IPM，逆透視映射），
+不是深度學習：拉直魚眼畫面，用每支相機的單應矩陣 `H` 投影到地面，再把接縫淡化。
+
+**拼得起來的關鍵**是量準四面棋盤在地面上的座標和車身四個角的位置，寫進
+[metric_layout_aug3.json](../../Code/Server/calibration_patterns/metric_layout_aug3.json)，不需要從上方拍的照片。
+只要有一面量錯，那支相機的畫面就會歪掉。相機沒有動過的話，換場地可以沿用同一組校正。
+
+| 程式（在 `Code/Server/`） | 用途 |
+|---|---|
+| `metric_extrinsic_from_boards.py` | 由四面棋盤算出每支相機的 `H` |
+| `capture_live_surround.py` | 四支相機各拍一張，加 `--stitch` 直接拼 |
+| `bev_deploy.py`、`bev_stitch.py` | 套用 `H`、拼接 |
+| `fisheye_ground_bev.py` | 9 月換鏡頭後的版本：前後相機直接用魚眼模型投影到地面 |
+
+## 結果
+
+左邊是四支相機的原圖，右邊是拼好的環景，上方是車頭。
+
+| 場景 | 原圖 | 環景 |
+|---|---|---|
+| 在桌上 | ![在桌上的四張原圖](../bev_examples/在桌上/raw_2x2.jpg) | ![在桌上的環景](../bev_examples/在桌上/surround_square.jpg) |
+| 在綠色桌墊 | ![在綠色桌墊的四張原圖](../bev_examples/在綠色桌墊/raw_2x2.jpg) | ![在綠色桌墊的環景](../bev_examples/在綠色桌墊/surround_square.jpg) |
+| 放在地上 | ![放在地上的四張原圖](../bev_examples/放在地上/raw_2x2.jpg) | ![放在地上的環景](../bev_examples/放在地上/surround_square.jpg) |
+| 有放磁鐵 | ![有放磁鐵的四張原圖](../bev_examples/有放磁鐵/raw_2x2.jpg) | ![有放磁鐵的環景](../bev_examples/有放磁鐵/surround_square.jpg) |
 
 ---
+
+以下是 2026-08-06 當時的操作筆記，USB 孔和相機位置都是當時的。
 
 ## 1. 相機對應（勿憑 video 編號硬記）
 
@@ -130,10 +156,3 @@ python3 bev_stitch.py --blend --feather 40 \
 
 車身遮罩數字來自  
 `calibration_patterns/bev_extrinsic_metric_auto/metric_extrinsic_auto_summary.json` → `car_mask_px`。
-
----
-
-## 6. 演算法一句話（給報告用）
-
-幾何式環景（IPM）：魚眼去畸變 → 每路平面單應 `H` → 扇形遮罩＋羽化拼接。  
-非深度學習 BEV。換場景可沿用同一組 `K/D/H`，前提是相機相對車身未動。

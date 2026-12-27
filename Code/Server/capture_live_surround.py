@@ -4,7 +4,7 @@
 Order: USB (left, right, rear) first, then CSI front.
 USB prefers YUYV with long warmup; left picks lowest-tear frame among candidates.
 
-See BEV_LIVE_CAPTURE.md for pitfalls (left MJPG tears, right flip_v).
+See docs/first_generation/surround_view.md for pitfalls (left MJPG tears, right flip_v).
 """
 
 from __future__ import annotations
