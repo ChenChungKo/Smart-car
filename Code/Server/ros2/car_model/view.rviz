@@ -1,0 +1,13 @@
+Panels: []
+Visualization Manager:
+  Class: ""
+  Displays:
+    - {Class: rviz_default_plugins/RobotModel, Name: Car, Enabled: true, Description Source: Topic, Description Topic: {Value: /robot_description, Durability Policy: Transient Local}, Alpha: 1}
+    - {Class: rviz_default_plugins/Grid, Name: Grid, Enabled: true, Cell Size: 0.05, Plane Cell Count: 12, Color: 150; 150; 150, Alpha: 0.6}
+  Global Options: {Background Color: 235; 238; 240, Fixed Frame: view, Frame Rate: 15}
+  Tools:
+    - {Class: rviz_default_plugins/MoveCamera}
+    - {Class: rviz_default_plugins/FocusCamera}
+  Views:
+    Current: {Class: rviz_default_plugins/Orbit, Name: Current, Distance: 0.52, Pitch: 0.5, Yaw: 0.6, Focal Point: {X: 0, Y: 0, Z: 0.055}, Near Clip Distance: 0.01, Target Frame: view}
+Window Geometry: {Width: 1100, Height: 860, X: 60, Y: 60, Hide Left Dock: true, Hide Right Dock: true}
