@@ -9,15 +9,15 @@ ArUco 標籤知道自己在哪裡，自己建地圖、避開障礙物、開上�
 
 ## 目前做到哪裡
 
-| 功能 | 狀態 | 程式 |
-|---|---|---|
-| 定位：牆上標籤＋IMU＋里程計，用卡爾曼濾波器合併 | ✅ 實車可用（2026-12-10） | [ROS 2](Code/Server/ros2/README.md) |
-| 原地轉指定角度、走指定距離 | ✅ 實車可用（2026-12-14） | ROS 2 的 `/turn`、`/drive` |
-| 開過坡道、繞場地一圈回到起點 | ✅ 實車連續 2 圈，113 秒和 90 秒（2026-12-14） | ROS 2 的 `/lap` |
-| 自己探索場地、建地圖 | ✅ 實車可用，但很慢：要停下來拍照（2026-12-08） | [tools/explore_map.py](Code/Server/tools/explore_map.py) |
-| 沿牆繞一圈，遇到障礙物繞過去 | ✅ 實車可用，一圈約 67–79 秒（2026-11-10） | [tools/straight_avoid.py](Code/Server/tools/straight_avoid.py) |
-| 光達建圖 | ⏳ 桌上測過，光達還沒裝上車 | ROS 2 的 `lidar:=slam` |
-| Nav2 | ⏳ 只在桌上測過，有已知問題 | ROS 2 |
+| 功能 | 狀態 | 日期 | 程式 |
+|---|---|---|---|
+| 定位：牆上標籤、IMU、里程計用卡爾曼濾波器合併 | ✅ 實車可用 | 2026/12/10 | [ROS 2](Code/Server/ros2/README.md) |
+| 原地轉指定角度、走指定距離 | ✅ 實車可用 | 2026/12/14 | ROS 2 的 `/turn`、`/drive` |
+| 開過坡道、繞場地一圈回到起點 | ✅ 實車連續 2 圈，113 秒和 90 秒 | 2026/12/14 | ROS 2 的 `/lap` |
+| 自己探索場地、建地圖 | ✅ 實車可用，但要停下來拍照，很慢 | 2026/12/08 | [explore_map.py](Code/Server/tools/explore_map.py) |
+| 沿牆繞一圈，遇到障礙物繞過去 | ✅ 實車可用，一圈約 67–79 秒 | 2026/11/10 | [straight_avoid.py](Code/Server/tools/straight_avoid.py) |
+| 光達建圖 | ⏳ 桌上測過，光達還沒裝上車 | | ROS 2 的 `lidar:=slam` |
+| Nav2 | ⏳ 只在桌上測過，有已知問題 | | ROS 2 |
 
 還沒解決的問題列在 [ROS 2 說明的〈還沒做 / 要注意〉](Code/Server/ros2/README.md#四還沒做--要注意)。
 
@@ -59,14 +59,19 @@ cd ~/Freenove_4WD_Smart_Car_Kit_for_Raspberry_Pi/Code/Server/ros2
 
 ### 不開 ROS 2 的工具
 
+先進入 `Code/Server`：
+
 ```bash
 cd ~/Freenove_4WD_Smart_Car_Kit_for_Raspberry_Pi/Code/Server
-python3 tools/open_car_imu.py                       # 「車上 IMU」視窗：姿態、相機畫面、即時地圖，可以按按鈕開始建圖
-python3 tools/explore_map.py --arm                  # 自己探索場地、建地圖，做完回到起點
-python3 tools/ramp_lap.py --line 127 --arm --laps 3 # 用建好的地圖繞坡道 3 圈；127 = 坡道中線離左牆幾公分
-python3 tools/straight_avoid.py --arm               # 沿牆繞一圈，遇到障礙物繞過去
-python3 tools/battery_monitor.py                    # 電池、供電、溫度的小視窗，和 ROS 2 可以同時開
 ```
+
+| 指令 | 做什麼 |
+|---|---|
+| `python3 tools/open_car_imu.py` | 「車上 IMU」視窗：姿態、相機畫面、即時地圖，可以按按鈕開始建圖 |
+| `python3 tools/explore_map.py --arm` | 自己探索場地、建地圖，做完回到起點 |
+| `python3 tools/ramp_lap.py --line 127 --arm --laps 3` | 用建好的地圖繞坡道 3 圈（127 是坡道中線離左牆幾公分） |
+| `python3 tools/straight_avoid.py --arm` | 沿牆繞一圈，遇到障礙物繞過去 |
+| `python3 tools/battery_monitor.py` | 電池、供電、溫度的小視窗，和 ROS 2 可以同時開 |
 
 - 不加 `--arm` 就只看、只規劃，輪子不動。
 - 坡道的位置目前要自己給，車子還不會自己找。
@@ -85,16 +90,16 @@ python3 tools/battery_monitor.py                    # 電池、供電、溫度�
 
 ## 資料夾
 
-```text
-Code/Server/            車上的程式：馬達、感測器、相機、定位
-Code/Server/ros2/       ROS 2 版本和車子的 3D 模型
-Code/Server/tools/      建圖、繞圈、校正、檢視視窗
-Code/Server/patrol/     巡邏程式；ROS 2 也用它的馬達控制
-Code/Server/calibration_patterns/   相機校正的照片和結果
-docs/                   硬體測試和早期做法的說明
-webots/                 模擬場地
-Application/、Code/Client/、Datasheet/、Picture/、Tutorial*.pdf   原廠的檔案
-```
+| 資料夾 | 內容 |
+|---|---|
+| [Code/Server](Code/Server) | 車上的程式：馬達、感測器、相機、定位 |
+| [Code/Server/ros2](Code/Server/ros2) | ROS 2 版本和車子的 3D 模型 |
+| [Code/Server/tools](Code/Server/tools) | 建圖、繞圈、校正、檢視視窗 |
+| [Code/Server/patrol](Code/Server/patrol) | 巡邏程式；ROS 2 也用它的馬達控制 |
+| [Code/Server/calibration_patterns](Code/Server/calibration_patterns) | 相機校正的照片和結果 |
+| [docs](docs) | 硬體測試和早期做法的說明 |
+| [webots](webots) | 模擬場地 |
+| Application、Code/Client、Datasheet、Picture、Tutorial | 原廠的檔案 |
 
 ## 早期的做法
 
