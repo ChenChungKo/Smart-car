@@ -7,8 +7,10 @@ Out of range -> +inf (REP 117).
 gpiozero's distance waits until it has echoes; with the car board unpowered (S1 off, or a bench supply straight into
 the Pi) none ever come and it waits for good; when they stop coming later on, it repeats its last readings. So the
 reading runs on its own thread, and only readings with an echo in the last STALE_S are published; while there are
-none the node says so once and /ultrasonic is silent (motion_node then stops a drive that watches it). Stamped with the time of
-the echo, not of sending: motion_node goes by it to leave out what came from where the gimbal looked before.
+none the node says so once and /ultrasonic is silent (motion_node then stops a drive that watches it). Silent for
+REOPEN_S, the sensor is closed and opened again, until it answers (12/27: one start in seven it never did). Stamped
+with the time of the echo, not of sending: motion_node goes by it to leave out what came from where the gimbal looked
+before.
 """
 from __future__ import annotations
 
@@ -27,6 +29,7 @@ import car_bringup.car_server  # noqa: F401  (puts Code/Server on the path)
 from car_bringup.spin import spin
 
 STALE_S = 0.5
+REOPEN_S = 2.0
 
 
 class UltrasonicNode(Node):
@@ -41,15 +44,24 @@ class UltrasonicNode(Node):
         self.started = time.monotonic()
         self.silent_said = False
         self.halt = threading.Event()
-        threading.Thread(target=self._read_loop, daemon=True, name="sonic").start()
+        self.reader = threading.Thread(target=self._read_loop, daemon=True, name="sonic")
+        self.reader.start()
         self.pub = self.create_publisher(Range, "ultrasonic", 10)
         self.create_timer(0.1, self._tick)
 
     def _read_loop(self) -> None:
-        while not self.halt.is_set():
-            cm = self.sonic.get_distance()         # blocks while there are no echoes
-            self.reading = (cm, time.monotonic() - self.sonic.echo_age())
-            self.halt.wait(0.05)
+        opened, tries = time.monotonic(), 0
+        while not self.halt.wait(0.05):
+            if self.sonic.ready() and not self.sonic.silent():      # (get_distance would wait for good)
+                self.reading = (self.sonic.get_distance(), time.monotonic() - self.sonic.echo_age())
+                if tries:
+                    self.get_logger().info(f"echoes again, the sensor opened {tries} times more")
+                    tries = 0
+            elif min(time.monotonic() - opened, self.sonic.echo_age()) > REOPEN_S:
+                pin = self.sonic.reopen()
+                opened, tries = time.monotonic(), tries + 1
+                if tries == 1:
+                    self.get_logger().warn(f"no echoes for {REOPEN_S:.0f} s (echo pin: {pin}): the sensor is opened again")
 
     def _tick(self) -> None:
         cm, t = self.reading
@@ -60,7 +72,6 @@ class UltrasonicNode(Node):
                 self.silent_said = True
             return
         if self.silent_said:
-            self.get_logger().info("echoes again")
             self.silent_said = False
         msg = Range()
         msg.header.stamp = (self.get_clock().now() - Duration(seconds=max(age, 0.0))).to_msg()
@@ -73,6 +84,7 @@ class UltrasonicNode(Node):
 
     def destroy_node(self) -> bool:
         self.halt.set()
+        self.reader.join(1.5)                      # it may be opening the sensor just now
         try:
             self.sonic.close()
         except Exception:  # noqa: BLE001
