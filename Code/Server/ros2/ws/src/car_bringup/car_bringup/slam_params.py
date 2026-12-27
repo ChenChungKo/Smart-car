@@ -4,6 +4,12 @@ import os
 from ament_index_python.packages import get_package_share_directory
 
 
+# Beside the tags (car.launch.py lidar:=both): its own map frame on a topic of its own, and no TF. map -> odom stays the
+# Kalman filter's (a frame has one parent); where slam_toolbox puts the car is only on /pose.
+BESIDE_MAP = "/lidar_map"
+BESIDE_TAGS = {"map_frame": "lidar_map", "map_name": BESIDE_MAP, "transform_publish_period": 0.0}
+
+
 def slam_parameters(base_frame: str, odometry: bool) -> list:
     """The package's online-async defaults, then ours. odometry=False: odom -> base is fixed (the lidar carried by
     hand), so every scan is matched (no travel threshold); True: the car's odometry moves it between scans."""

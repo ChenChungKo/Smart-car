@@ -572,6 +572,10 @@ class SafetySensors:
             values[name] = raw if self.args.active_high else int(not raw)
         return expand_ir_hits(values)
 
+    def sonic_silent(self) -> bool:
+        """The ultrasonic is in use and hears nothing any more (ultrasonic.SILENT_S): nothing may drive on it."""
+        return self.sonic is not None and self.sonic.silent()
+
     def read_sonic(self) -> float | None:
         if self.sonic is None:
             return None

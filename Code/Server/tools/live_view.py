@@ -58,6 +58,8 @@ REASONS = (("stuck", "離東西太近，也沒有原路可退"), ("no way", "地
 
 
 def in_chinese(reason: str) -> str:
+    if "no ultrasonic" in reason:
+        return "超音波沒有資料（電池裝了嗎？S1 開了嗎？）"
     for start, text in REASONS:
         if reason.startswith(start):
             return text
@@ -239,6 +241,15 @@ class Live:
         self.thread.join(2.0)
         if self.helper is not None:
             self.helper.terminate()
+        try:
+            self._write()
+        except OSError:
+            pass
+
+    def after(self, text: str, why: str = "", **values) -> None:
+        """Once closed: what is worked out from the stored run is still shown in the windows."""
+        self.doing(text, why)
+        self.put(**values)
         try:
             self._write()
         except OSError:

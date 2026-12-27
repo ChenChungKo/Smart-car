@@ -123,6 +123,7 @@ class CarStatusPanel:
         if not name:
             self.note.config(text="沒有車子程式在跑")
         elif row and row.get("armed") is False:
-            self.note.config(text=f"{name}（沒有 --arm：指令沒有送出）")
+            how = "armed:=true" if name == "ROS 2" else "--arm"
+            self.note.config(text=f"{name}（沒有 {how}：指令沒有送出）")
         else:
             self.note.config(text=f"{name}　藍 = 往前、橘 = 往後")

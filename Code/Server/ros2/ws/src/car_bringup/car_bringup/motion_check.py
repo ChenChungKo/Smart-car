@@ -33,7 +33,7 @@ from rclpy.node import Node
 STAND_S = 2.5
 SETTLE_S = 1.0
 OUTLIER_M, OUTLIER_DEG = 0.04, 4.0
-CAMERAS = ("gimbal", "front", "rear")
+CAMERAS = ("gimbal", "front", "rear", "right", "left")
 CSV = Path("/ws/log/motion_check.csv")
 FIELDS = ["time", "move", "asked", "reported", "tags", "tags_n", "tags_sd", "filter", "error_tags", "drift_cm",
           "heading_deg", "why"]

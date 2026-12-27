@@ -6,7 +6,8 @@ so a pan points the same way every time). tilt_deg: + up, the servo angle is gim
 tilt_deg (tilt_sign still to be checked on the car).
 
 Nothing moves unless armed:=true (Servo() itself drives pan and tilt to gimbal_home.json when it starts). Unarmed,
-the node only publishes the home angles, so the gimbal's frames exist in TF.
+the node only publishes the home angles, so the gimbal's frames exist in TF. When it ends the gimbal is turned
+straight ahead and the servos are released (Servo.release_gimbal): held, they buzz, most of all at +90, the end of the pan servo's range.
 
 /joint_states (rad): gimbal_pan_joint = the camera's real turn, commanded pan x car_nav.json gimbal_tags scale_left or
 scale_right (gimbal_mount.car_T_camera); sonic_pan_joint = the commanded pan, as the tools place the ultrasonic;
@@ -15,6 +16,7 @@ gimbal_tilt_joint + = down (about y, left). + pan = counter-clockwise = left.
 from __future__ import annotations
 
 import math
+import time
 
 import rclpy
 from rclpy.executors import ExternalShutdownException
@@ -23,6 +25,7 @@ from sensor_msgs.msg import JointState
 from std_msgs.msg import Float64
 
 from car_bringup.car_server import car_nav
+from car_bringup.spin import spin
 from servo import load_gimbal_home, load_left_90_pan, load_right_90_pan, servo_pan_for_bearing  # Code/Server/servo.py
 
 
@@ -74,12 +77,22 @@ class GimbalNode(Node):
         msg.position = [math.radians(real), math.radians(self.pan_deg), -math.radians(self.tilt_deg)]
         self.pub.publish(msg)
 
+    def destroy_node(self) -> bool:
+        if self.servo is not None:
+            try:
+                self.servo.apply_gimbal_home()
+                time.sleep(0.5)                     # let it get there
+                self.servo.release_gimbal()
+            except OSError as exc:
+                print(f"gimbal_node: the servos were not released ({exc})", flush=True)
+        return super().destroy_node()
+
 
 def main() -> None:
     rclpy.init()
     node = GimbalNode()
     try:
-        rclpy.spin(node)
+        spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

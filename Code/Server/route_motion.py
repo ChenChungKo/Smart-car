@@ -9,6 +9,10 @@ from route_common import *  # noqa: F401,F403
 
 class MotionMixin:
     def drive(self, pwm):
+        silent = getattr(getattr(self, "sensors", None), "sonic_silent", None)       # (ROS 2's base_node has no sensors here)
+        if silent is not None and silent():
+            self.stop()
+            raise Abort("no ultrasonic: no echo for 1 s (is the battery in, S1 on?)")
         if self.motor is not None:
             self.motor.set_motor_model(*pwm)
 

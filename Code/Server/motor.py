@@ -1,10 +1,16 @@
 import time
+import wheel_guard
 from pca9685 import PCA9685
 
 class Ordinary_Car:
     def __init__(self):
-        self.pwm = PCA9685(0x40, debug=True)
-        self.pwm.set_pwm_freq(50)
+        wheel_guard.take()                     # one program at a time; WheelsBusy if another has them
+        try:
+            self.pwm = PCA9685(0x40, debug=True)
+            self.pwm.set_pwm_freq(50)
+        except BaseException:
+            wheel_guard.release()
+            raise
     def duty_range(self, duty1, duty2, duty3, duty4):
         if duty1 > 4095:
             duty1 = 4095
@@ -65,14 +71,29 @@ class Ordinary_Car:
             self.pwm.set_motor_pwm(5,4095)
     def set_motor_model(self, duty1, duty2, duty3, duty4):
         duty1,duty2,duty3,duty4=self.duty_range(duty1,duty2,duty3,duty4)
-        self.left_upper_wheel(-duty1)
-        self.left_lower_wheel(-duty2)
-        self.right_upper_wheel(-duty3)
-        self.right_lower_wheel(-duty4)
+        turning = any((duty1,duty2,duty3,duty4))
+        if turning:
+            wheel_guard.turning(True)          # from here on the guard stops the wheels if this program is gone
+        try:
+            self.left_upper_wheel(-duty1)
+            self.left_lower_wheel(-duty2)
+            self.right_upper_wheel(-duty3)
+            self.right_lower_wheel(-duty4)
+        except OSError:                        # the I2C bus fails now and then: a stop has to get through
+            if turning:
+                raise
+            try:
+                wheel_guard.stop_board()
+            except OSError:
+                wheel_guard.stop_failed()      # callers may swallow the error: the guard goes on until it is through
+                raise
+        if not turning:
+            wheel_guard.turning(False)
 
     def close(self):
         self.set_motor_model(0,0,0,0)
         self.pwm.close()
+        wheel_guard.release()
 
 if __name__=='__main__':
     PWM = Ordinary_Car()          

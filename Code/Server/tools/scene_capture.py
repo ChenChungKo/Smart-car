@@ -143,6 +143,8 @@ class Sonar(threading.Thread):
 
 class Rig:
     def __init__(self, step: float):
+        import wheel_guard
+        wheel_guard.refuse()                      # ROS 2 or another program has the car: say so before opening anything
         self.arena, self.car = load_json(MAP_PATH), load_json(CAR_PATH)
         self.gimbal_model = self.car.get("gimbal_tags")
         if self.gimbal_model is None:

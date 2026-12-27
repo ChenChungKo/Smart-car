@@ -1,8 +1,8 @@
 """The 2S battery's voltage -> /battery (sensor_msgs/BatteryState), once a second.
 
 Read with adc.py (ADS7830 at 0x48, channel 2) like the car's tools; the battery window (tools/battery_monitor.py) can
-keep running, both only read the chip. No battery (a bench supply straight into the Pi): the chip does not answer
-and present = false.
+keep running, both only read the chip. No battery (a bench supply straight into the Pi): present = false, and the
+voltage is NaN when the chip does not answer (so look at `present`: NaN < limit is false).
 """
 from __future__ import annotations
 
@@ -15,11 +15,14 @@ from sensor_msgs.msg import BatteryState
 
 import car_bringup.car_server  # noqa: F401  (puts Code/Server on the path)
 
+from car_bringup.spin import spin
+
 
 class BatteryNode(Node):
     def __init__(self) -> None:
         super().__init__("battery_node")
-        from adc import ADC                         # Code/Server/adc.py
+        from adc import ADC, NO_BATTERY_V           # Code/Server/adc.py
+        self.no_battery = NO_BATTERY_V
         self.adc = None
         try:
             self.adc = ADC()
@@ -41,7 +44,7 @@ class BatteryNode(Node):
                 volts = self.adc.read_adc(2) * self.scale
             except OSError:
                 volts = None
-        msg.present = volts is not None and volts >= 6.0
+        msg.present = volts is not None and volts >= self.no_battery
         msg.voltage = float(volts) if volts is not None else math.nan
         self.pub.publish(msg)
 
@@ -50,7 +53,7 @@ def main() -> None:
     rclpy.init()
     node = BatteryNode()
     try:
-        rclpy.spin(node)
+        spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

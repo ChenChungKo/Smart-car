@@ -33,6 +33,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile
 from visualization_msgs.msg import Marker, MarkerArray
 
 from car_bringup.car_server import CAR_DIR
+from car_bringup.spin import spin
 
 WALL_T, WALL_H = 0.05, 0.15
 BLUE, GREY = (0.1, 0.45, 0.9), (0.28, 0.28, 0.3)   # the arena's blue foam and dark grey walls; opaque (see-through ones
@@ -240,7 +241,7 @@ def main() -> None:
     rclpy.init()
     node = ArenaMap()
     try:
-        rclpy.spin(node)
+        spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

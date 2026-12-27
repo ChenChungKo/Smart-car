@@ -24,6 +24,7 @@ import numpy as np
 from sensor_msgs.msg import CameraInfo, Image
 
 from car_bringup.car_server import CAR_DIR, camera_hardware
+from car_bringup.spin import spin
 
 CALIB_W, CALIB_H = 640, 480                    # the size the intrinsics were calibrated at
 
@@ -106,7 +107,7 @@ class UsbCameraNode(Node):
             self.get_logger().info(f"{self.role} camera: {self.torn} torn frames dropped so far")
 
     def destroy_node(self) -> bool:
-        self.feed._stop.set()
+        self.feed.close()                          # waits for its thread: still reading at the end, it aborts the process
         return super().destroy_node()
 
 
@@ -114,7 +115,7 @@ def main() -> None:
     rclpy.init()
     node = UsbCameraNode()
     try:
-        rclpy.spin(node)
+        spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

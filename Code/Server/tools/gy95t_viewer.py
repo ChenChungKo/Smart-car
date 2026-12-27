@@ -24,10 +24,13 @@
 """
 import argparse
 import csv
+import glob
 import math
+import os
 import struct
 import threading
 import time
+import traceback
 
 import serial
 
@@ -145,13 +148,28 @@ def detect(port, bauds=(115200, 9600, 230400, 57600, 38400, 19200), secs=1.0):
     return None, None
 
 
-class Reader(threading.Thread):
-    """背景執行緒：持續讀取序列埠並解析最新一幀。"""
+def usb_socket(port):
+    """這個序列埠在哪個實體 USB 孔（/dev/serial/by-path 的名字）；不是 USB 或別的系統時就是原本的名字。"""
+    for p in glob.glob("/dev/serial/by-path/*"):
+        if os.path.realpath(p) == os.path.realpath(port):
+            return p
+    return port
 
-    def __init__(self, port, baud, model="95t"):
+
+class Reader(threading.Thread):
+    """背景執行緒：持續讀取序列埠並解析最新一幀。拔掉或 USB 斷線時每秒重開一次，插回去就接著讀（trouble() 說現在怎麼了）。"""
+
+    QUIET_S = 1.5                                  # 這麼久沒有新資料就不算數
+
+    def __init__(self, port, baud, model="95t", mode06=None):
         super().__init__(daemon=True)
         self.model = model
         self.port, self.baud = port, baud
+        self.socket = usb_socket(port)             # 重開時用實體 USB 孔的名字：重插後 ttyUSB 編號可能換成別的裝置
+        self.mode06 = mode06                       # 重開後要再寫一次的寄存器 0x06（不存檔的設定，模組斷電就沒了）
+        self._mode_tries, self._mode_t = 0, 0.0
+        self.lost = False                          # 埠斷了，正在重開
+        self.heard = time.monotonic()              # 最近一筆新資料
         self.program, self._found, self._checked, self._turned = "", "", 0.0, None
         self.ser = serial.Serial(port, baud, timeout=0.1)
         self.buf = bytearray()
@@ -286,6 +304,44 @@ class Reader(threading.Thread):
                 self._turned = (deg, t)
                 self.latest = {**{k: None for k in MODELS[self.model]["fields"] if k != "ang"}, **s["imu"]}
                 self.frames += 1
+                self.heard = time.monotonic()
+
+    def trouble(self) -> str:
+        """現在沒有新資料的原因；有資料時是空字串。"""
+        if time.monotonic() - self.heard < self.QUIET_S and not self.lost:
+            return ""
+        if self.program:
+            return f"{self.program} 正在用 IMU\n結束後自動接回來"
+        return "IMU 斷線\n重新連線中…" if self.lost else "IMU 沒有資料"
+
+    def _open(self) -> bool:
+        """重開序列埠（讓給跑車程式後，或斷線後）。"""
+        try:
+            ser = serial.Serial(self.socket, self.baud, timeout=0.1)
+        except (serial.SerialException, OSError, ValueError):
+            return False
+        self.ser = ser
+        if not self.running:                       # 這時視窗剛好關了
+            ser.close()
+            return False
+        self.buf.clear()
+        if self.lost:                              # 模組可能重新上過電
+            self.cfg = None
+        self.program, self.lost, self._gt, self._still = "", False, None, False
+        self._recent.clear()
+        self.heard = time.monotonic()
+        self._mode_tries, self.last_ack = 0 if self.mode06 is None else 10, None
+        return True
+
+    def _set_mode(self):
+        """再寫一次 0x06，直到模組回應（它忙著送資料時會漏掉）。"""
+        with self.lock:
+            ack = self.last_ack
+        if ack == ("ok", 0x06, self.mode06):
+            self._mode_tries = 0
+        elif time.monotonic() - self._mode_t > 0.4:
+            self._mode_tries, self._mode_t = self._mode_tries - 1, time.monotonic()
+            self.write_reg(0x06, self.mode06)
 
     def run(self):
         while self.running:
@@ -293,19 +349,15 @@ class Reader(threading.Thread):
             if other and not self.program:                # 讓出序列埠
                 self.program, self._turned, self._anchor = other, None, None
                 self.ser.close()
-            if self.program:
-                if other:
-                    self._from_program()
-                    time.sleep(0.05)
-                    continue
-                try:
-                    self.ser = serial.Serial(self.port, self.baud, timeout=0.1)
-                except (serial.SerialException, OSError):
-                    time.sleep(1.0)
-                    continue
-                self.buf.clear()
-                self.program, self._gt, self._still = "", None, False
-                self._recent.clear()
+            if self.program and other:
+                self._from_program()
+                time.sleep(0.05)
+                continue
+            if (self.program or self.lost) and not self._open():
+                time.sleep(1.0)
+                continue
+            if self._mode_tries > 0:
+                self._set_mode()
             now = time.time()
             if self.cfg is None and self.frames and now - self._last_req > 0.5:
                 self._last_req = now
@@ -316,8 +368,15 @@ class Reader(threading.Thread):
                 self._send(bytes([0xA4, 0x03, *self._stream]))
             try:
                 chunk = self.ser.read(256)
-            except (serial.SerialException, TypeError, OSError):   # 關閉視窗時埠被關掉
-                break
+            except (serial.SerialException, TypeError, OSError):   # 關閉視窗時埠被關掉；或拔掉、USB 斷線
+                if not self.running:
+                    break
+                self.lost = True
+                try:
+                    self.ser.close()               # 不放開的話，插回來會換成別的編號
+                except (serial.SerialException, OSError):
+                    pass
+                continue
             if chunk:
                 self.buf += chunk
                 self._parse()
@@ -379,6 +438,7 @@ class Reader(threading.Thread):
                         self._stream = (start, n)
                         self.latest = d
                         self.frames += 1
+                        self.heard = time.monotonic()
                         self._integrate(d)
             del buf[:total]
 
@@ -415,13 +475,13 @@ def run_test(port, baud, model):
     r.close()
 
 
-def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
+def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto", mode06=None):
     import tkinter as tk
     from tkinter import filedialog, messagebox
 
     M = MODELS[model]
     try:
-        reader = Reader(port, baud, model)
+        reader = Reader(port, baud, model, mode06)
     except serial.SerialException as e:
         messagebox.showerror("IMU 檢視器", f"無法開啟 {port}：\n{e}\n\n請先關閉其他佔用此埠的程式（例如 GY25T 上位機）。")
         return
@@ -504,6 +564,7 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
     side.pack(side="left", padx=(8, 0))
     gauge_caption = tk.Label(left, text="左：Roll（外部視角從車尾看）　右：Pitch（從側面看，車頭在右）", fg=fg, bg=bg,
                              font=font)
+    alert = tk.Label(left, text="", fg="white", bg="#a02020", font=font, padx=14, pady=8)     # 沒有新資料時蓋在儀表上（見 tick）
     # 下面的說明列不顯示（儀表裡已標 Roll、Pitch）；變數留著給小螢幕版面用
     comp_row = tk.Frame(left, bg=bg)           # 航向圖（靠左）＋右邊的電池與馬達面板
     comp_row.pack(anchor="w", fill="x", pady=(10, 0))
@@ -645,12 +706,30 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
                                             initialfile=time.strftime("gy95t_%Y%m%d_%H%M%S.csv"))
         if not path:
             return
-        f = open(path, "w", newline="", encoding="utf-8-sig")
+        try:
+            f = open(path, "w", newline="", encoding="utf-8-sig", buffering=1)      # 一行一行寫：寫不進去馬上知道，斷電也不會少一段
+        except OSError as e:
+            messagebox.showerror("記錄 CSV", f"無法建立檔案：\n{e}")
+            return
         w = csv.writer(f)
-        w.writerow(["time", "roll", "pitch", "heading", "yaw_raw", "temp", "acc_x", "acc_y", "acc_z",
-                    "gyr_x", "gyr_y", "gyr_z", "mag_x", "mag_y", "mag_z", "level"])
         logger["file"], logger["writer"] = f, w
         log_btn.config(text="停止記錄")
+        write_row(["time", "roll", "pitch", "heading", "yaw_raw", "temp", "acc_x", "acc_y", "acc_z",
+                   "gyr_x", "gyr_y", "gyr_z", "mag_x", "mag_y", "mag_z", "level"])
+
+    def write_row(row):
+        """寫不進去（例如空間滿了、隨身碟拔掉）就停止記錄並說明。"""
+        try:
+            logger["writer"].writerow(row)
+        except (OSError, ValueError) as e:
+            f, logger["file"], logger["writer"] = logger["file"], None, None
+            try:
+                f.close()
+            except (OSError, ValueError):
+                pass
+            log_btn.config(text="開始記錄 CSV")
+            message = f"寫入失敗，已停止記錄：\n{e}"
+            root.after(10, lambda: messagebox.showerror("記錄 CSV", message))
 
     btns = tk.Frame(btn_slot, bg=bg)
     btns.pack(anchor="w")
@@ -797,7 +876,14 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
                     x, y = h + p[ix] / m * h, h - p[iy] / m * h
                     c.create_rectangle(x, y, x + 1, y + 1, outline="#59d47a")
                 c.create_text(4, 4, text=f"{len(pts)} 點", fill="#777", anchor="nw", font=("Consolas", 8))
-        root.after(400, draw_plots)
+
+    def draw_plots_again():
+        try:
+            draw_plots()
+        except Exception as e:  # noqa: BLE001
+            went_wrong(e)
+        finally:
+            root.after(400, draw_plots_again)
 
     tk.Button(btns, text="校準…", command=open_cal, width=8).pack(side="left")
 
@@ -1100,7 +1186,7 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
     last = {"t": time.time(), "n": 0, "rate": 0.0}
     # 畫面只在有變化時才重畫：每次重畫都要合成整個畫面（GPU）並讓 VNC 重新傳送，2026-11-23 量到儀表每秒重畫 20 次
     # 讓 GPU 忙 90%。儀表：傾斜變 0.1° 以上、航向變 0.2° 以上才重畫；文字：每 0.2 秒、內容有變才更新。
-    shown = {"att": None, "gimbal": None, "text_t": 0.0}
+    shown = {"att": None, "gimbal": None, "text_t": 0.0, "why": ""}
     texts = {}
 
     def set_text(widget, text):
@@ -1108,9 +1194,45 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
             texts[widget] = text
             widget.config(text=text)
 
+    errors = {"last": ""}
+
+    def went_wrong(e):
+        """更新出錯：印出來（同一個錯只印一次），下一次照樣更新。"""
+        text = f"{type(e).__name__}: {e}"
+        if text != errors["last"]:
+            errors["last"] = text
+            traceback.print_exc()
+
+    def write_log(d, n, now, roll, pitch, yaw):
+        logger["n"] = n
+        vec = lambda v: list(v) if v is not None else ["", "", ""]
+        write_row([f"{now:.3f}", roll, pitch, f"{yaw:.2f}", d["yaw"], d["temp"], *vec(d["acc"]), *vec(d["gyr"]),
+                   *vec(d.get("mag")), "" if d.get("level") is None else d["level"]])
+
     def tick():
+        try:
+            refresh()
+        except Exception as e:  # noqa: BLE001  一次出錯不能讓視窗從此不更新
+            went_wrong(e)
+        finally:
+            root.after(50, tick)
+
+    def refresh():
         with reader.lock:
             d, n = reader.latest, reader.frames
+        why = reader.trouble()
+        if why != shown["why"]:
+            shown["why"] = why
+            if why:
+                alert.config(text=why)
+                alert.place(in_=top_row, relx=0.5, rely=0.5, anchor="center")
+                alert.lift()
+                for name in ("Roll", "Pitch", "Yaw"):
+                    set_text(big[name], "--")
+            else:
+                alert.place_forget()
+        if why:
+            d = None                               # 舊的數值不當成現在的
         now = time.time()
         if now - last["t"] >= 1:
             last["rate"] = (n - last["n"]) / (now - last["t"])
@@ -1132,11 +1254,8 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
                 draw_side(pitch)
                 draw_compass(yaw)
             update_cal(d, n)
-            if logger["writer"]:
-                vec = lambda v: list(v) if v is not None else ["", "", ""]
-                logger["writer"].writerow([f"{now:.3f}", roll, pitch, f"{yaw:.2f}", d["yaw"], d["temp"],
-                                           *vec(d["acc"]), *vec(d["gyr"]), *vec(d.get("mag")),
-                                           "" if d.get("level") is None else d["level"]])
+            if logger["writer"] and n != logger.get("n"):
+                write_log(d, n, now, roll, pitch, yaw)
         if d and now - shown["text_t"] >= 0.2:
             shown["text_t"] = now
             set_text(big["Roll"], f"{roll:.2f}°")
@@ -1183,7 +1302,6 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
             set_text(detail, "\n".join(lines))
             set_text(status, f"{M['name']}  {port} @ {baud}   {last['rate']:.0f} 幀/秒   "
                              f"有效 {n}   校驗失敗 {reader.bad}")
-        root.after(50, tick)
 
     def on_close():
         if logger["file"]:
@@ -1256,7 +1374,7 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
             return None, None
         from map_panel import KIND
         if mp.live is not None:
-            return ("跑車程式" if mp.running else None), mp.row
+            return (("ROS 2" if mp.live.get("ros") else "跑車程式") if mp.running else None), mp.row
         return KIND.get(mp.run.parent.name, "執行中"), mp.row
 
     try:
@@ -1300,7 +1418,7 @@ def run_gui(port, baud, model, mount=None, camera="gimbal", screen="auto"):
     draw_side(0)
     draw_compass(0)
     tick()
-    draw_plots()
+    draw_plots_again()
     root.mainloop()
 
 
@@ -1316,6 +1434,8 @@ if __name__ == "__main__":
     ap.add_argument("--rev-pitch", type=int, choices=[0, 1], default=None)
     ap.add_argument("--camera", choices=["雲台", "前", "後", "左", "右", "鳥瞰", "關", "無"], default="雲台",
                     help="右側相機區一開始顯示哪支（關 = 有相機區但先不開；無 = 不要相機區）；只在車上的 Pi 有")
+    ap.add_argument("--mode06", type=lambda v: int(v, 0), default=None,
+                    help="重新連線後再寫一次的寄存器 0x06（例如 0x73；不存檔）")
     ap.add_argument("--screen", choices=["auto", "small", "large"], default="auto", help="版面大小（預設依螢幕）")
     a = ap.parse_args()
 
@@ -1332,4 +1452,4 @@ if __name__ == "__main__":
     mount = {"xdir": a.xdir, "rev_yaw": a.rev_yaw, "rev_roll": a.rev_roll, "rev_pitch": a.rev_pitch}
     cam = {"雲台": "gimbal", "前": "front", "後": "rear", "左": "left", "右": "right", "鳥瞰": "bev", "關": "",
            "無": None}[a.camera]
-    run_test(a.port, baud, model) if a.test else run_gui(a.port, baud, model, mount, cam, a.screen)
+    run_test(a.port, baud, model) if a.test else run_gui(a.port, baud, model, mount, cam, a.screen, a.mode06)

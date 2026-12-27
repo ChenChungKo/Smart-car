@@ -4,7 +4,7 @@ driver "official": Leishen's ROS 2 driver (ws/src/lslidar_ros2, patched by ros2/
 so that it exits when the port is lost instead of spinning at 100 % CPU) under respawn, so an unplugged / replugged
 lidar or a USB reset comes back by itself; the port should be the /dev/serial/by-id name, since a replugged board
 can come back as ttyACM1. The lidar stops only when told (motor_control 0); it is told 1 once at the start, in case
-it was left stopped. Its first few turns after a (re)start are wrong (made-up packets, spin-up), so slam starts later
+it was left stopped, and lidar_off stops it when the launch ends (the driver itself leaves it spinning). Its first few turns after a (re)start are wrong (made-up packets, spin-up), so slam starts later
 (SLAM_DELAY in the launch files). With a body box, laser_filters' LaserScanBoxFilter drops the echoes off the car
 (box on base_link: the car's outline + margin) between the driver's /lidar/scan_raw and /scan.
 
@@ -45,6 +45,7 @@ def lidar_nodes(driver: str, port: str, range_min: float = 0.03, body: tuple | N
         TimerAction(period=2.0, actions=[ExecuteProcess(
             cmd=["ros2", "topic", "pub", "--once", "/lidar/motor_control", "std_msgs/msg/Int8", "{data: 1}"],
             output="log")]),
+        Node(package="car_bringup", executable="lidar_off", name="lidar_off", output="screen", arguments=[port]),
     ]
     if body:
         hx, hy = float(body[0]) / 2 + margin, float(body[1]) / 2 + margin
